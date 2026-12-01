@@ -172,6 +172,7 @@ output_image_path = base_directory_path / output_image_name
 plt.subplots_adjust(wspace=0, hspace=0)
 
 plt.savefig(output_image_path, dpi=300, bbox_inches='tight', pad_inches=0.1)
+plt.savefig(output_image_path.with_suffix('.svg'), format='svg', bbox_inches='tight', pad_inches=0.1)
 plt.close()
 #plt.show()
 

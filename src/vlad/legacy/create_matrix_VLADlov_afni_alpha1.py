@@ -184,6 +184,7 @@ def make_design_plots(df: pd.DataFrame,
     fig.tight_layout(rect=(0, 0.05, 1, 1))
     out_design = os.path.join(out_dir, f"{prefix}_afni_design_matrix.png")
     fig.savefig(out_design, dpi=200)
+    fig.savefig(os.path.splitext(out_design)[0] + ".svg", format="svg", bbox_inches="tight")
     plt.close(fig)
 
     # Correlation matrix
@@ -199,6 +200,7 @@ def make_design_plots(df: pd.DataFrame,
     fig.tight_layout()
     out_corr = os.path.join(out_dir, f"{prefix}_afni_design_correlation.png")
     fig.savefig(out_corr, dpi=200)
+    fig.savefig(os.path.splitext(out_corr)[0] + ".svg", format="svg", bbox_inches="tight")
     plt.close(fig)
 
     print("[INFO] Saved design diagnostics:")
