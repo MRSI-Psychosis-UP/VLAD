@@ -109,6 +109,7 @@ def _slice_figure(image, values, significant, reference, output, title, cmap):
         annotate=True, draw_cross=False, title=title,
     )
     display.savefig(output, dpi=140)
+    display.savefig(Path(output).with_suffix('.svg'), dpi=140)
     display.close()
 
 

@@ -235,10 +235,13 @@ def check_collinearity_and_export(df_corr, main_variable, output_dir, matrix_nam
     corr_path = os.path.join(output_dir, f"{matrix_name}_correlation_matrix.png")
     plt.tight_layout()
     plt.savefig(corr_path, dpi=300)
+    plt.savefig(os.path.splitext(corr_path)[0] + ".svg", format="svg", bbox_inches="tight")
     plt.close()
     print(f" -> correlation heatmap saved to {corr_path}")
     try:
         shutil.copy(corr_path, os.path.join(output_dir, f"{matrix_name}_correlation.png"))
+        shutil.copy(os.path.splitext(corr_path)[0] + ".svg",
+                    os.path.join(output_dir, f"{matrix_name}_correlation.svg"))
     except Exception:
         pass
 
@@ -306,6 +309,7 @@ def plot_design_and_contrast(design_df, subject_col, visit_col,
 
     out_path = os.path.join(output_dir, f"{matrix_name}_design_and_contrast.png")
     plt.savefig(out_path, dpi=300)
+    plt.savefig(os.path.splitext(out_path)[0] + ".svg", format="svg", bbox_inches="tight")
     plt.close(fig)
     print(f" -> design+contrast figure saved to {out_path}")
     return out_path
@@ -517,6 +521,8 @@ def main():
     visualisation_copy = os.path.join(output_dir, f"{matrix_name}_visualisation.png")
     try:
         shutil.copy(design_contrast_img, visualisation_copy)
+        shutil.copy(os.path.splitext(design_contrast_img)[0] + ".svg",
+                    os.path.splitext(visualisation_copy)[0] + ".svg")
     except Exception as exc:
         print(f"[WARN] Could not copy design visualisation to {visualisation_copy}: {exc}")
 

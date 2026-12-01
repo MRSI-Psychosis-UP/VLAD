@@ -217,6 +217,12 @@ def combine_heatmap_and_contrast(df_selected, contrast_matrix, output_dir, matri
             dpi=300,
             pad_inches=0.1
         )
+        combined_fig.savefig(
+            os.path.splitext(combined_figure_path)[0] + ".svg",
+            format="svg",
+            bbox_inches='tight',
+            pad_inches=0.1,
+        )
     finally:
         plt.close(combined_fig)
 
@@ -268,6 +274,12 @@ def check_collinearity_and_export(df_selected, main_variable, output_dir, matrix
             bbox_inches='tight',
             dpi=300,
             pad_inches=0.1
+        )
+        correlation_fig.savefig(
+            os.path.splitext(combined_figure_path)[0] + ".svg",
+            format="svg",
+            bbox_inches='tight',
+            pad_inches=0.1,
         )
     finally:
         plt.close(correlation_fig)
