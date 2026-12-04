@@ -1,0 +1,198 @@
+--- a/randomise.cc
++++ b/randomise.cc
+@@ -75,6 +75,10 @@
+ 
+ #include <algorithm>
+ #include <random>
++#include <exception>
++#include <mutex>
++#include <omp.h>
++#include "utils/threading.h"
+ 
+ using namespace std;
+ using namespace Utilities;
+@@ -742,7 +746,15 @@
+     catch (...) {cerr << "using lowram" << endl; lowram=true;}
+   }
+ 
+-  for(unsigned long perm=1; perm<=nPerms; perm++) {
++  int workerCount=opts.nthreads.value();
++  // These rarely used upstream modes mutate design or dof objects. Retain
++  // their original implementation rather than sharing that state.
++  if (workerCount>1 && (voxelwiseDesign.isSet || opts.nMultiVariate.value()>1)) {
++    cout << "VLAD native Randomise: this design uses the serial compatibility path" << endl;
++    workerCount=1;
++  }
++  const unsigned long serialPermutations=(workerCount>1 ? 1 : nPerms);
++  for(unsigned long perm=1; perm<=serialPermutations; perm++) {
+ 
+     ColumnVector permvec = permuter.nextPermutation(perm,opts.verbose.value(), isNormalising || opts.outputTextPerm.value());
+     dmperm=PermutedDesign(dm,permvec,permuter.isFlipping);
+@@ -773,6 +785,111 @@
+ 
+     if ( massThreshold > 0 )
+       clusterMassStatistic(clusterMasses,tstat,mask,massThreshold,perm,opts.output_permstat.value());
++  }
++
++  if (workerCount>1 && nPerms>1) {
++    struct PermutationResult {
++      Matrix statistic, enhanced;
++      volume<int> clusterLabels, massLabels;
++      ColumnVector clusterSizes, massSizes;
++    };
++    // Each worker owns its mask, including NEWIMAGE's mutable lazy caches.
++    // The input data/design/contrast matrices are shared read-only.
++    vector<volume<float> > workerMasks(workerCount,mask);
++    vector<volume<float> > workerSmoothedMasks(workerCount,smoothedMask);
++    std::mutex f2zMutex;
++    for(unsigned long first=2; first<=nPerms; ) {
++      const int batchSize=(int)min((unsigned long)workerCount,nPerms-first+1);
++      vector<ColumnVector> permutations(batchSize);
++      vector<PermutationResult> results(batchSize);
++      vector<std::exception_ptr> failures(batchSize);
++      // Keep RNG and permutation history on the coordinator, in exactly the
++      // same sequence as upstream. A batch uses at most workerCount vectors.
++      for(int item=0;item<batchSize;item++)
++        permutations[item]=permuter.nextPermutation(first+item,false,
++                                      isNormalising || opts.outputTextPerm.value());
++
++      #pragma omp parallel for schedule(static) num_threads(workerCount)
++      for(int item=0;item<batchSize;item++) {
++        try {
++          const int worker=omp_get_thread_num();
++          const volume<float>& localMask=workerMasks[worker];
++          Matrix localDesign=PermutedDesign(dm,permutations[item],permuter.isFlipping);
++          Matrix localPe,localCope,localVarcope,localSigmaSquared(1,nVoxels);
++          vector<int> localDof(dof);
++          localSigmaSquared=0;
++          PermutationResult& result=results[item];
++          result.statistic=evaluateStatistics(datam,localDesign,tc,localPe,localCope,
++                              localVarcope,localSigmaSquared,localDof,rankF,
++                              opts.nMultiVariate.value(),tstatnum<0);
++          if(opts.var_sm_sig.value()>0 && tstatnum>0)
++            result.statistic=SD(result.statistic,sqrt(smoothTstat(localSigmaSquared,
++                                localMask,workerSmoothedMasks[worker],opts.var_sm_sig.value())));
++          if(opts.tfce.value()) {
++            result.enhanced=result.statistic;
++            if(tstatnum<0) {
++              ColumnVector zstat,dofVector(result.statistic.AsColumn());
++              dofVector=localDof[0];
++              // Upstream F2z owns a process-wide singleton; only conversion
++              // is serialized. TFCE and model fitting still run concurrently.
++              {
++                std::lock_guard<std::mutex> lock(f2zMutex);
++                F2z::ComputeFStats(result.enhanced.AsColumn(),tc.Nrows(),dofVector,zstat);
++              }
++              result.enhanced=zstat.AsRow();
++            }
++            // Identity was completed above, so every worker uses its exact
++            // TFCE integration step, including the no-positive-values case.
++            if(tfce_delta>0)
++              result.enhanced=tfce(result.enhanced,localMask,tfce_delta,
++                                  opts.tfce_height.value(),opts.tfce_size.value(),
++                                  opts.tfce_connectivity.value());
++            else result.enhanced=0;
++          }
++          if(clusterThreshold>0) {
++            volume4D<float> spatialStatistic;
++            spatialStatistic.setmatrix(result.statistic,localMask);
++            spatialStatistic.binarise(clusterThreshold);
++            result.clusterLabels=connected_components(spatialStatistic[0],result.clusterSizes,CLUST_CON);
++          }
++          if(massThreshold>0) {
++            volume4D<float> spatialStatistic,originalSpatialStatistic;
++            spatialStatistic.setmatrix(result.statistic,localMask);
++            originalSpatialStatistic=spatialStatistic;
++            spatialStatistic.binarise(massThreshold);
++            result.massLabels=connected_components(spatialStatistic[0],result.massSizes,CLUST_CON);
++            result.massSizes=0;
++            for(int z=0;z<localMask.zsize();z++)
++              for(int y=0;y<localMask.ysize();y++)
++                for(int x=0;x<localMask.xsize();x++)
++                  if(result.massLabels(x,y,z)>0)
++                    result.massSizes(result.massLabels(x,y,z))+=originalSpatialStatistic[0](x,y,z);
++          }
++        } catch(...) { failures[item]=std::current_exception(); }
++      }
++      // Store only on the coordinator, in upstream order. In particular,
++      // p-value counts and two-pass floating-point sums are never reduced in
++      // a different order, and workers never write output files.
++      for(int item=0;item<batchSize;item++) {
++        if(failures[item]) std::rethrow_exception(failures[item]);
++        const unsigned long perm=first+item;
++        if(opts.verbose.value()) cout << "Starting permutation " << perm << endl;
++        const PermutationResult& result=results[item];
++        tstat=result.statistic;
++        if(opts.isDebugging.value()) cerr << "statistic Maximum: " << tstat.Maximum() << endl;
++        voxels.store(tstat,perm,&mask,opts.output_permstat.value());
++        if(opts.tfce.value()) {
++          clusterEnhanced.store(result.enhanced,perm,&mask,opts.output_permstat.value());
++          if(!lowram && clusterEnhanced.isAveraging)
++            previousTFCEStat.Row(perm)=result.enhanced.Row(1);
++        }
++        if(clusterThreshold>0)
++          clusters.store(result.clusterLabels,result.clusterSizes,mask,1,perm,opts.output_permstat.value());
++        if(massThreshold>0)
++          clusterMasses.store(result.massLabels,result.massSizes,mask,1,perm,opts.output_permstat.value());
++      }
++      first+=batchSize;
++    }
+   }
+   //End of Permutations
+ 
+@@ -992,6 +1109,18 @@
+     cout << endl;
+   }
+   try {
++    if(opts.nthreads.value()<1)
++      throw Exception("--threads must be a positive integer");
++    if(opts.nthreads.value()>omp_get_num_procs())
++      throw Exception("--threads exceeds the available CPU affinity; reduce --threads");
++    // One explicit parallel level: permutation workers. Disable nested
++    // NEWIMAGE/BLAS pools before constructing any input image or matrix.
++    Utilities::NoOfThreads::set_default_num_threads(1);
++    Utilities::fsl_init_blas_threading(1);
++    omp_set_dynamic(0);
++    omp_set_max_active_levels(1);
++    if(opts.verbose.value() && !opts.parallelData.value() && !opts.how_many_perms.value())
++      cout << "VLAD native Randomise: " << opts.nthreads.value() << " permutation worker thread(s)" << endl;
+     Initialise(opts,mask,data,Tcontrasts,model,Fcontrasts,blockLabels,effectiveDesign);
+     bool needsDemean=true;
+     for (int i=1;i<=model.Ncols();i++) if ( fabs( (model.Column(i)).Sum() ) > 0.0001 ) needsDemean=false;
+--- a/ranopts.h
++++ b/ranopts.h
+@@ -95,6 +95,7 @@
+   Utilities::Option<bool> how_many_perms;
+   Utilities::Option<bool> parallelData;
+   Utilities::Option<int> n_perm;
++  Utilities::Option<int> nthreads;
+   Utilities::Option<bool> voxelwiseOutput;
+   Utilities::Option<bool> doFOnly;
+   Utilities::Option<bool> tfce;
+@@ -190,6 +191,9 @@
+    n_perm(std::string("-n"), 5000,
+ 	    std::string("~<n_perm>\tnumber of permutations (default 5000, set to 0 for exhaustive)"),
+ 	    false, Utilities::requires_argument),
++   nthreads(std::string("--threads"), 1,
++            std::string("~<n>\tVLAD native permutation worker threads (default 1)"),
++            false, Utilities::requires_argument),
+    voxelwiseOutput(std::string("-x"),false,
+ 	    std::string("\toutput voxelwise corrected p-value images"),
+ 		 false, Utilities::no_argument),
+@@ -285,7 +289,7 @@
+ 	   std::string("output stats to simulate the output of film"),
+ 		false, Utilities::no_argument),
+ 
+-   options("randomise v2.9", "randomise -i <input> -o <output> -d <design.mat> -t <design.con> [options]")
++   options("randomise v2.9 (VLAD native threads)", "randomise -i <input> -o <output> -d <design.mat> -t <design.con> [options]")
+      {
+ 
+      try {
+@@ -302,6 +306,7 @@
+        options.add(how_many_perms);
+        options.add(parallelData);
+        options.add(n_perm);
++       options.add(nthreads);
+        options.add(voxelwiseOutput);
+        options.add(doFOnly);
+        options.add(tfce);

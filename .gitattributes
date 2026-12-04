@@ -1,2 +1,5 @@
 *.sh text eol=lf
 /vlad text eol=lf
+
+# Unified patches preserve upstream context whitespace verbatim.
+src/vlad/native_randomise/patches/*.patch -whitespace

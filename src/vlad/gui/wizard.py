@@ -796,7 +796,7 @@ def settings_page(state):
     cpu_limit = available_cpu_threads()
     a, b = st.columns(2)
     with a:
-        nperm = st.number_input('Permutations', min_value=0, max_value=1000000, value=5000, step=500, key='wf_nperm', help='0 requests exhaustive permutations.')
+        nperm = st.number_input('Permutations', min_value=0, max_value=1000000, value=5000, step=500, key='wf_nperm', help='0 requests exhaustive permutations, including with multiple threads.')
         tfce = st.checkbox('TFCE · threshold-free cluster enhancement', value=True, key='wf_tfce')
         voxelwise = st.checkbox('Also output voxelwise corrected p-values', value=False, key='wf_voxelwise')
         uncorr = st.checkbox('Output uncorrected p-values', value=False, key='wf_uncorrected')
@@ -805,7 +805,7 @@ def settings_page(state):
         npar = parallel.number_input('Parallel tests (npar)', min_value=1, value=min(4, cpu_limit), step=1,
                                     key='wf_npar', help='Maximum number of map tests run at the same time.')
         nthread = threads.number_input('Threads per test (nthread)', min_value=1, value=1, step=1,
-                                       key='wf_nthread', help='CPU workers per map test. Above 1, use randomise_parallel to split permutations across local processes.')
+                                       key='wf_nthread', help='Native C++ permutation threads per map test. Above 1, VLAD builds and uses its threaded FSL randomise executable.')
         st.caption(f'CPU allocation: {npar} × {nthread} = {npar * nthread} / {cpu_limit} available CPU threads.')
         try:
             parallel_settings({'npar': npar, 'nthread': nthread}, cpu_limit=cpu_limit)
@@ -828,11 +828,8 @@ def settings_page(state):
                'Run up to npar map tests at once, with nthread CPU workers per test. '
                'The product npar × nthread must fit the available CPU threads.')
     if nthread > 1:
-        st.caption('Parallel tests complete after FSL merges their permutation fragments. '
-                   'FSL assigns fragment seeds and may adjust the requested permutation count; '
-                   'results can differ from a serial run with the same seed.')
-        if nperm == 0:
-            st.error('Exhaustive permutations require nthread=1. Choose a positive permutation count to use randomise_parallel.')
+        st.caption('Permutations run in native C++ threads with the same seed and sampling sequence '
+                   'as serial Randomise. The first threaded run builds a local executable from FSL source.')
     if tfce:
         with st.expander('TFCE report slices'):
             state['tfce_slice_template'] = _tfce_slice_template(state)

@@ -23,6 +23,7 @@ from rich.progress import BarColumn, Progress, TaskProgressColumn, TextColumn, T
 from vlad.gui.cohorts import atomic_text
 from vlad.gui.design import _vest, validate_contrasts
 from vlad.gui.templates import validate_reference_anatomy
+from vlad.native_randomise.build import ensure_threaded_randomise
 from vlad.workflow.core import (NATIVE_SPACES, local_nifti_path, validate_mask_path, validate_output_location,
                                 validate_population_paths)
 from vlad.workflow.gauge import correct_map_voxelwise, gauge_from_group_means
@@ -115,6 +116,11 @@ def _emit_progress(metabolite, stage, current, total=None, detail=''):
     if _RICH_PROGRESS is not None and metabolite in _RICH_TASKS:
         with _OUTPUT_LOCK:
             counter = f'{current}/{total}' if total else f'permutation {current}'
+            if total is None:
+                # Rich's update(total=None) leaves the previous total intact.
+                # Clear the public Task field when later contrasts are unknown.
+                task_id = _RICH_TASKS[metabolite]
+                next(task for task in _RICH_PROGRESS.tasks if task.id == task_id).total = None
             _RICH_PROGRESS.update(
                 _RICH_TASKS[metabolite], completed=current,
                 total=total, counter=counter,
@@ -157,11 +163,11 @@ def _analysis_stack_name(plan, metabolite):
     return 'signals.nii.gz'
 
 
-def randomise_command(plan, metabolite, executable=None, *, relative_paths=False):
+def randomise_command(plan, metabolite, executable=None):
     directory = Path(plan['output_dir']) / metabolite
     settings = plan['randomise']
     if executable is None:
-        executable = 'randomise_parallel' if settings.get('nthread', 1) > 1 else 'randomise'
+        executable = 'vlad_randomise' if settings.get('nthread', 1) > 1 else 'randomise'
     input_stack = _analysis_stack_name(plan, metabolite)
     argv = [executable, '-i', str(directory / input_stack), '-o', str(directory / 'randomise'),
             '-m', str(directory / 'population_mask.nii.gz'), '-d', str(Path(plan['output_dir']) / 'design.mat'),
@@ -176,78 +182,63 @@ def randomise_command(plan, metabolite, executable=None, *, relative_paths=False
     if settings.get('variance_smoothing', 0): argv += ['-v', str(settings['variance_smoothing'])]
     if settings.get('seed') is not None: argv += [f"--seed={settings['seed']}"]
     if settings.get('blocks'): argv += ['-e', str(Path(plan['output_dir']) / 'design.grp')]
-    if relative_paths:
-        # FSL's parallel shell script expands its arguments without quoting.
-        # Relative filenames keep study paths containing spaces out of the script.
-        for flag in ('-i', '-o', '-m', '-d', '-t', '-f', '-e'):
-            if flag in argv:
-                index = argv.index(flag) + 1
-                argv[index] = os.path.relpath(argv[index], directory)
+    if settings.get('nthread', 1) > 1:
+        argv.append(f'--threads={settings["nthread"]}')
     return argv
 
 
-def _check_parallel_backend(environment):
-    """Require synchronous local tasks so the per-test CPU cap is enforceable."""
-    if not shutil.which('randomise', path=environment.get('PATH')):
-        raise ValueError('FSL randomise is required by randomise_parallel. Configure FSLDIR.')
-    executable = shutil.which('fsl_sub', path=environment.get('PATH'))
-    if not executable:
-        raise ValueError('nthread > 1 requires FSL fsl_sub with local parallel execution support.')
-    config = subprocess.run([executable, '--show_config'], env=environment,
-                            capture_output=True, text=True, check=True).stdout
-    if not re.search(r'''(?m)^method:\s*['"]?shell['"]?\s*$''', config):
-        raise ValueError('nthread > 1 requires fsl_sub configured with method: shell '
-                         'for local execution. Configure fsl_sub or use nthread=1.')
-    if not re.search(r'(?mi)^\s+run_parallel:\s*true\s*$', config):
-        raise ValueError('Enable run_parallel in the fsl_sub shell configuration '
-                         'or use nthread=1.')
-
-
-def _check_parallel_permutations(command, environment, directory):
-    """Avoid the upstream merger's invalid scaling for small permutation spaces."""
-    executable = shutil.which('randomise', path=environment.get('PATH'))
-    if not executable:
-        raise ValueError('FSL randomise is required by randomise_parallel. Configure FSLDIR.')
-    arguments = [executable, *command[1:]]
-    info = subprocess.run([*arguments, '-Q'], env=environment, cwd=directory,
-                          capture_output=True, text=True, check=True).stdout.split()
-    if len(info) != 4:
-        raise ValueError('Could not read randomise parallel configuration. Use nthread=1.')
-    requested, chunk = int(info[0]), int(info[3])
-    query = subprocess.run([*arguments, '-q'], env=environment, cwd=directory,
-                           capture_output=True, text=True, check=True).stdout
-    counts = re.findall(r'([\d.eE+]+) (?:permutations|sign-flips) required for exhaustive test', query)
-    if not counts or any(float(count) < max(requested, chunk) for count in counts):
-        raise ValueError('This design has too few unique permutations for randomise_parallel '
-                         'to merge safely. Use nthread=1 for this test.')
-
-
-def _run_randomise(command, *, environment, metabolite, permutations, contrasts, cwd=None):
+def _run_randomise(command, *, environment, metabolite, permutations, contrasts, cwd=None,
+                   defer_completion=False):
     """Stream Randomise while replacing per-permutation spam with progress events."""
     _emit('Running: ' + __import__('shlex').join(command))
-    parallel = Path(command[0]).name == 'randomise_parallel'
-    total = permutations * contrasts if permutations > 0 and not parallel else None
-    detail = ('Parallel permutations; waiting for fragments and merged results' if parallel
-              else f'{contrasts} contrast(s), sequential')
+    total = permutations * contrasts if permutations > 0 else None
+    threads = next((arg.split('=', 1)[1] for arg in command if arg.startswith('--threads=')), '1')
+    detail = f'{contrasts} contrast(s), {threads} thread(s) per test'
     _emit_progress(metabolite, 'Randomise', 0, total, detail)
     process = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, text=True, bufsize=1, cwd=cwd)
     last_permutation = 0
+    completed_permutations = 0
+    current_count = None
+    announced_counts = []
     contrast_index = 0
     last_bucket = -1
     reported_error = False
     assert process.stdout is not None
     for raw in process.stdout:
         line = raw.rstrip()
-        if parallel and re.search(r'(?i)\bERROR\b|Error submitting job', line):
+        if re.search(r'(?i)^ERROR:|FSL ERROR', line):
             reported_error = True
+        count_match = re.match(r'Doing\s+(?:all\s+)?([\d.eE+]+)\s+(?:random|unique)\s+permutations\b',
+                               line, flags=re.IGNORECASE)
+        if count_match:
+            # Randomise can cap the request at the unique permutation count;
+            # different contrasts can have different counts. Its announcement
+            # starts a new contrast even when the previous one had only 1 perm.
+            if announced_counts or last_permutation:
+                completed_permutations += last_permutation or current_count or 0
+                contrast_index += 1
+            current_count = int(float(count_match.group(1)))
+            announced_counts.append(current_count)
+            last_permutation = 0
+            total = (completed_permutations + current_count
+                     if len(announced_counts) >= contrasts else None)
+            last_bucket = -1
+            _emit_progress(metabolite, 'Randomise', completed_permutations, total,
+                           f'contrast {min(contrast_index + 1, contrasts)}/{contrasts}; '
+                           f'{current_count} permutations')
         match = re.search(r'Starting permutation\s+(\d+)', line, flags=re.IGNORECASE)
         if match:
             permutation = int(match.group(1))
-            if permutations > 0 and last_permutation and permutation <= last_permutation:
+            if last_permutation and permutation <= last_permutation:
+                completed_permutations += (last_permutation if announced_counts or permutations == 0
+                                           else permutations)
                 contrast_index += 1
+                current_count = None
+                if announced_counts:
+                    total = None
             last_permutation = permutation
-            current = contrast_index * permutations + permutation if permutations > 0 else permutation
+            current = completed_permutations + permutation
             if total and _RICH_PROGRESS is not None:
                 current = min(current, total)
                 _emit_progress(metabolite, 'Randomise', current, total,
@@ -259,18 +250,20 @@ def _run_randomise(command, *, environment, metabolite, permutations, contrasts,
                     last_bucket = bucket
                     _emit_progress(metabolite, 'Randomise', current, total,
                                    f'contrast {min(contrast_index + 1, contrasts)}/{contrasts}')
-            elif permutation == 1 or permutation % 100 == 0:
-                _emit_progress(metabolite, 'Randomise', permutation, None, 'exhaustive permutations')
+            elif permutation == 1 or permutation % 100 == 0 or permutation == current_count:
+                _emit_progress(metabolite, 'Randomise', current, None,
+                               f'contrast {min(contrast_index + 1, contrasts)}/{contrasts}')
             continue
         if line:
             _emit(f'[{metabolite}] {line}')
     code = process.wait()
     if code or reported_error:
         raise subprocess.CalledProcessError(code or 1, command)
-    if parallel:
-        # The caller verifies all merged maps before publishing completion.
-        return
-    _emit_progress(metabolite, 'Complete', total or last_permutation, total or last_permutation,
+    completed = (completed_permutations + (last_permutation or current_count or 0)
+                 if announced_counts or not total else total)
+    if defer_completion:
+        return completed
+    _emit_progress(metabolite, 'Complete', completed, completed,
                    f'{contrasts} contrast(s) completed sequentially')
 
 
@@ -281,16 +274,14 @@ def _statistic_outputs(model):
 def _analyse_metabolite(plan, metabolite, executable, environment):
     """Run one map within its allocated share of the workflow's CPU budget."""
     analyte = _analyte(plan, metabolite)
-    parallel = plan['randomise'].get('nthread', 1) > 1
-    command = randomise_command(plan, metabolite, executable, relative_paths=parallel)
+    threaded = plan['randomise'].get('nthread', 1) > 1
+    command = randomise_command(plan, metabolite, executable)
     statistic, labels = _statistic_outputs(plan['model'])
     directory = Path(plan['output_dir']) / metabolite
-    if parallel:
-        _check_parallel_permutations(command, environment, directory)
-    _run_randomise(command, environment=environment, metabolite=analyte['label'],
-                   permutations=plan['randomise']['permutations'],
-                   contrasts=len(labels), cwd=directory if parallel else None)
-    if parallel:
+    completed = _run_randomise(command, environment=environment, metabolite=analyte['label'],
+                               permutations=plan['randomise']['permutations'],
+                               contrasts=len(labels), defer_completion=threaded)
+    if threaded:
         modes = (['tfce'] if plan['randomise'].get('tfce', True) else [])
         if plan['randomise'].get('voxelwise'):
             modes.append('vox')
@@ -298,8 +289,8 @@ def _analyse_metabolite(plan, metabolite, executable, environment):
             for mode in modes:
                 path = directory / f'randomise_{mode}_corrp_{statistic}{number}.nii.gz'
                 if not path.is_file():
-                    raise ValueError(f'{analyte["label"]}: randomise_parallel did not produce '
-                                     f'the merged result {path.name}. Check {directory / "randomise_logs"}.')
+                    raise ValueError(f'{analyte["label"]}: threaded randomise did not produce '
+                                     f'the expected result {path.name}. Check the analysis log.')
     population = nib.load(directory / 'population_mask.nii.gz').get_fdata()
     summary = []
     for number, label in enumerate(labels, 1):
@@ -310,9 +301,10 @@ def _analyse_metabolite(plan, metabolite, executable, environment):
             summary.append({'metabolite': analyte['label'], 'analyte': metabolite,
                             'contrast': label, 'map': str(pmap), 'signal_stack': _analysis_stack_name(plan, metabolite),
                             'voxels_p_le_0.05': int(np.count_nonzero((values >= .95) & (population > 0)))})
-    if parallel:
-        _emit_progress(analyte['label'], 'Complete', 1, 1,
-                       f'{len(labels)} contrast(s); parallel results merged')
+    if threaded:
+        total = completed or plan['randomise']['permutations'] * len(labels)
+        _emit_progress(analyte['label'], 'Complete', total, total,
+                       f'{len(labels)} contrast(s) completed with {plan["randomise"]["nthread"]} threads')
     return summary
 
 
@@ -380,10 +372,7 @@ def validate_plan(plan):
     options = plan['randomise']
     nperm = options['permutations']
     if not isinstance(nperm, int) or nperm < 0: raise ValueError('Permutations must be a nonnegative integer (0 means exhaustive).')
-    _, nthread = parallel_settings(options)
-    if nthread > 1 and nperm == 0:
-        raise ValueError('Exhaustive permutations (0) require nthread=1. '
-                         'Choose a finite permutation count for randomise_parallel.')
+    parallel_settings(options)
     if not isinstance(options.get('gauge_correction', False), bool):
         raise ValueError('Gauge correction must be enabled or disabled.')
     if modality == 'DWI' and _gauge_enabled(plan):
@@ -568,19 +557,21 @@ def execute(plan, *, prepare_only=False):
     validate_plan(plan)
     npar, nthread = parallel_settings(plan['randomise'])
     environment = dict(os.environ, FSLOUTPUTTYPE='NIFTI_GZ')
-    # The parallel wrapper supplies CPU workers itself; prevent nested BLAS/OpenMP
-    # parallelism from multiplying the requested allocation, including serial runs.
-    for variable in ('OMP_NUM_THREADS', 'OMP_THREAD_LIMIT', 'OPENBLAS_NUM_THREADS',
+    # The native permutation loop owns threading. Keep math libraries sequential
+    # so they cannot multiply the requested allocation inside each OpenMP worker.
+    for variable in ('OPENBLAS_NUM_THREADS',
                      'MKL_NUM_THREADS', 'MKL_DOMAIN_NUM_THREADS', 'GOTO_NUM_THREADS',
-                     'BLIS_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS', 'NUMEXPR_NUM_THREADS'):
+                     'BLIS_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS', 'NUMEXPR_NUM_THREADS',
+                     'FSL_NUM_THREADS'):
         environment[variable] = '1'
-    environment['FSLSUB_PARALLEL'] = str(nthread)
-    program = 'randomise_parallel' if nthread > 1 else 'randomise'
-    executable = shutil.which(program, path=environment.get('PATH'))
+    environment['OMP_NUM_THREADS'] = environment['OMP_THREAD_LIMIT'] = str(nthread)
+    environment['OMP_MAX_ACTIVE_LEVELS'] = '1'
+    environment.pop('FSLSUB_PARALLEL', None)
+    program = 'vlad_randomise' if nthread > 1 else 'randomise'
+    executable = (ensure_threaded_randomise(environment) if not prepare_only and nthread > 1
+                  else shutil.which(program, path=environment.get('PATH')))
     if not prepare_only and not executable:
         raise ValueError(f'FSL {program} was not found. Run ./install.sh or configure FSLDIR.')
-    if not prepare_only and nthread > 1:
-        _check_parallel_backend(environment)
     output = Path(plan['output_dir'])
     if output.exists(): raise ValueError('This run folder already exists. Choose a new run name to keep results intact.')
     tissue_paths, tissue_probabilities = report_tissue_inputs(plan)
@@ -703,7 +694,7 @@ def execute(plan, *, prepare_only=False):
         _emit(f'Running {program} for {len(metabolites)} {modality} map(s): '
               f'npar={npar}, nthread={nthread}; up to {workers} parallel tests × '
               f'{nthread} CPU worker(s) = {workers * nthread}/{available_cpu_threads()} available CPU threads.')
-        progress_permutations = plan['randomise']['permutations'] if nthread == 1 else 0
+        progress_permutations = plan['randomise']['permutations']
         if not sys.stdout.isatty():
             total = progress_permutations * len(result_labels) if progress_permutations > 0 else None
             for label in display_labels:
@@ -740,7 +731,7 @@ def main(argv=None):
     parser.add_argument('--plan', required=True, type=Path)
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--npar', type=int, help='Maximum parallel map tests (formerly nproc).')
-    parser.add_argument('--nthread', type=int, help='CPU workers per test; >1 uses randomise_parallel.')
+    parser.add_argument('--nthread', type=int, help='Native permutation threads per test.')
     parser.add_argument('--report-only', action='store_true',
                         help='Regenerate the visual HTML report for an existing completed run.')
     parser.add_argument('--reference-anatomy', help='Anatomical template NIfTI for a report-only run.')

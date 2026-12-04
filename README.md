@@ -138,11 +138,11 @@ The command generator has six steps:
    corrected outputs, seed and exchangeability blocks. Set **Parallel tests
    (`npar`)** for the number of maps processed concurrently and **Threads per
    test (`nthread`)** for CPU workers allocated to each map. Their product must
-   fit the available CPU threads. Above one worker per test, VLAD uses
-   `randomise_parallel` with `FSLSUB_PARALLEL=nthread` to run permutation
-   fragments locally and merge their results. FSL assigns fragment seeds and
-   may adjust the permutation count, so results can differ from a serial run.
-   Exhaustive permutations (`0`) require `nthread=1`.
+   fit the available CPU threads. Above one thread per test, VLAD uses a locally
+   compiled FSL `randomise` with native permutation threads. It preserves the
+   serial permutation sequence for the same seed, including exhaustive runs (`0`).
+   The first threaded run builds this executable against your installed FSL;
+   see [native Randomise setup](docs/native-randomise.md).
 6. **Command** — choose the study output folder and run name, then click
    **Generate command**. VLAD validates the complete design, creates the study
    `plans/` and `runs/` parent directories, saves an immutable JSON plan, and

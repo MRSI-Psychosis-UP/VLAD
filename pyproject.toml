@@ -26,6 +26,10 @@ dependencies = [
 [project.scripts]
 vlad = "vlad.cli:main"
 
+[tool.hatch.build]
+# Package initializers are required even though the repository ignores this name.
+artifacts = ["src/vlad/**/__init__.py"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/vlad"]
 

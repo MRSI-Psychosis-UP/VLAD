@@ -126,8 +126,7 @@ When it changes, VLAD starts using the new folder and leaves the old one intact.
    **Omnibus ANOVA** runs one F-test of equality across groups, adjusted for any
    selected confounds. VLAD writes `design.fts` and reports corrected F-statistic
    results. Changed model coding requires reviewing the contrasts.
-5. **Randomise settings** — set permutations (5000 by default; 0 is exhaustive
-   and requires `nthread=1`),
+5. **Randomise settings** — set permutations (5000 by default; 0 is exhaustive),
    parallel map tests (`npar`, 4 by default or the available CPU threads if fewer)
    and CPU workers per test (`nthread`, 1 by default), TFCE and its
    H/E/connectivity parameters, voxelwise/uncorrected outputs,
@@ -150,14 +149,13 @@ When it changes, VLAD starts using the new folder and leaves the old one intact.
    including queued maps. A bar spans all contrasts: with two contrasts,
    contrast 1 advances it from 0–50% and contrast 2 from 50–100%.
 
-   With `nthread>1`, each test uses `randomise_parallel` and
-   `FSLSUB_PARALLEL=nthread` to split permutations across local processes.
-   This requires the `fsl_sub` shell backend with `run_parallel` enabled.
-   Designs with too few unique permutations to merge safely require `nthread=1`.
-   Each map remains active until FSL merges its fragments; progress is indeterminate
-   during this stage. FSL assigns fragment seeds and may adjust the requested
-   permutation count, so a parallel run can differ from a serial run with the
-   same seed.
+   With `nthread>1`, each test uses VLAD's locally compiled `vlad_randomise`
+   with native C++ permutation threads. Permutation generation and result
+   accumulation retain their serial order, preserving the same seed and
+   permutation sequence. Small permutation spaces and exhaustive runs are
+   supported. Progress remains visible as permutations complete.
+   The first threaded run builds the executable against your installed FSL.
+   See [native Randomise setup](native-randomise.md) for prerequisites and validation.
    Raw FSL `randomise` commands bypass this
    wrapper and therefore retain FSL's per-permutation output; the GUI does not
    present them as runnable alternatives.

@@ -120,13 +120,17 @@ class GuidedInterfaceTests(GuidedFixture):
         self.assertEqual((plan['randomise']['npar'], plan['randomise']['nthread']), (3, 1))
         self.assertNotIn('nproc', plan['randomise'])
 
-    def test_exhaustive_permutations_need_one_worker_per_test(self):
+    def test_exhaustive_permutations_support_native_threads(self):
         app = self.app()
         self.page(app, 4)
         app.number_input(key='wf_nthread').set_value(2)
         app.number_input(key='wf_nperm').set_value(0).run()
-        self.assertFalse(app.exception)
-        self.assertTrue(any('nthread=1' in item.value for item in app.error))
+        self.healthy(app)
+        self.assertEqual(app.session_state['guided_workflow']['randomise']['permutations'], 0)
+        state = self.state()
+        state['randomise'] = dict(app.session_state['guided_workflow']['randomise'])
+        plan = compile_plan(state, self.base / 'threaded-exhaustive')
+        self.assertEqual((plan['randomise']['permutations'], plan['randomise']['nthread']), (0, 2))
 
     def test_command_model_summary_counts_regressor_groups(self):
         plan = {'model': {
