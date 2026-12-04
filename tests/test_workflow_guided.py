@@ -343,13 +343,13 @@ class GuidedWorkflowTests(GuidedFixture):
         self.assertIn('50%', terminal.getvalue())
         self.assertIn('NAA · Randomise', terminal.getvalue())
 
-        plan = self.plan(); plan['randomise']['nproc'] = 0
-        with self.assertRaisesRegex(ValueError, 'nproc'):
+        plan = self.plan(); plan['randomise']['npar'] = 0
+        with self.assertRaisesRegex(ValueError, 'npar'):
             validate_plan(plan)
 
-    def test_nproc_runs_metabolites_concurrently_but_once_each(self):
+    def test_npar_runs_metabolites_concurrently_but_once_each(self):
         plan = self.plan()
-        plan['randomise']['nproc'] = 2
+        plan['randomise']['npar'] = 2
         barrier = threading.Barrier(2)
         calls = []
         lock = threading.Lock()
@@ -360,6 +360,7 @@ class GuidedWorkflowTests(GuidedFixture):
             barrier.wait(timeout=5)
 
         with (patch('vlad.workflow.runner.shutil.which', return_value='/fake/randomise'),
+              patch('vlad.workflow.parallel.available_cpu_threads', return_value=8),
               patch('vlad.workflow.runner._run_randomise', side_effect=fake_randomise)):
             execute(plan)
         self.assertEqual(sorted(calls), [('CrPCr', 2), ('NAA', 2)])

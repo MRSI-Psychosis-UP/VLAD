@@ -22,6 +22,7 @@ from vlad.gui.templates import (_cache_home, fetch_anatomical_image, fsl_white_m
 from vlad.workflow.core import (build_model, discover_dwi_series, discover_metabolites, dwi_grouped_series_label,
                                 parse_contrast_text, read_covariates, scan_signals, scan_quality, signature,
                                 validate_mask_path, validate_output_location, validate_population_paths)
+from vlad.workflow.parallel import available_cpu_threads, parallel_settings
 from vlad.workflow.runner import validate_plan
 from vlad.workflow.tissues import TISSUES, load_mask_image, load_white_matter_image, report_tissue_inputs, tissue_mask_paths
 
@@ -792,6 +793,7 @@ def _tfce_slice_template(state):
 
 def settings_page(state):
     st.header('Randomise settings')
+    cpu_limit = available_cpu_threads()
     a, b = st.columns(2)
     with a:
         nperm = st.number_input('Permutations', min_value=0, max_value=1000000, value=5000, step=500, key='wf_nperm', help='0 requests exhaustive permutations.')
@@ -799,8 +801,16 @@ def settings_page(state):
         voxelwise = st.checkbox('Also output voxelwise corrected p-values', value=False, key='wf_voxelwise')
         uncorr = st.checkbox('Output uncorrected p-values', value=False, key='wf_uncorrected')
     with b:
-        nproc = st.number_input('Concurrent maps (nproc)', min_value=1, max_value=64, value=4, step=1,
-                                key='wf_nproc', help='Maximum simultaneous Randomise processes. Contrasts within each map remain sequential.')
+        parallel, threads = st.columns(2)
+        npar = parallel.number_input('Parallel tests (npar)', min_value=1, value=min(4, cpu_limit), step=1,
+                                    key='wf_npar', help='Maximum number of map tests run at the same time.')
+        nthread = threads.number_input('Threads per test (nthread)', min_value=1, value=1, step=1,
+                                       key='wf_nthread', help='CPU workers per map test. Above 1, use randomise_parallel to split permutations across local processes.')
+        st.caption(f'CPU allocation: {npar} × {nthread} = {npar * nthread} / {cpu_limit} available CPU threads.')
+        try:
+            parallel_settings({'npar': npar, 'nthread': nthread}, cpu_limit=cpu_limit)
+        except ValueError as exc:
+            st.error(str(exc))
         smoothing = st.number_input('Variance smoothing σ (mm)', min_value=0., value=0., step=.5, key='wf_variance', help='FSL -v; smooths variance estimates, not the input signal maps. Zero disables it.')
         seed = st.number_input('Random seed', min_value=0, value=42, key='wf_seed')
         blocks_column = st.selectbox('Exchangeability-block column (optional)', ['None', *list(state.get('frame', pd.DataFrame()).columns)], key='wf_blocks',
@@ -810,11 +820,19 @@ def settings_page(state):
         h = c.number_input('Height exponent H', min_value=0., value=2., key='wf_tfce_h')
         extent = d.number_input('Extent exponent E', min_value=0., value=.5, key='wf_tfce_e')
         connectivity = e.selectbox('Connectivity', [6, 26], key='wf_tfce_c')
-    state['randomise'] = {'permutations': int(nperm), 'nproc': int(nproc),
+    state['randomise'] = {'permutations': int(nperm), 'npar': int(npar), 'nthread': int(nthread),
                           'tfce': tfce, 'voxelwise': voxelwise, 'uncorrected': uncorr,
                           'variance_smoothing': float(smoothing), 'seed': int(seed), 'tfce_h': float(h), 'tfce_e': float(extent),
                           'tfce_c': connectivity, 'block_column': blocks_column}
-    st.caption('The model includes an intercept. Image and mask preparation run sequentially. Randomise runs up to nproc maps concurrently, with contrasts within one map tested sequentially.')
+    st.caption('The model includes an intercept. Image and mask preparation run sequentially. '
+               'Run up to npar map tests at once, with nthread CPU workers per test. '
+               'The product npar × nthread must fit the available CPU threads.')
+    if nthread > 1:
+        st.caption('Parallel tests complete after FSL merges their permutation fragments. '
+                   'FSL assigns fragment seeds and may adjust the requested permutation count; '
+                   'results can differ from a serial run with the same seed.')
+        if nperm == 0:
+            st.error('Exhaustive permutations require nthread=1. Choose a positive permutation count to use randomise_parallel.')
     if tfce:
         with st.expander('TFCE report slices'):
             state['tfce_slice_template'] = _tfce_slice_template(state)
@@ -857,6 +875,8 @@ def compile_plan(state, output):
         rows.append({'visit': visit, 'images': row['images'], 'quality': indexed_quality.get(visit, {}).get('quality', {})})
     options = dict(state.get('randomise', {}))
     if not options: raise ValueError('Review Randomise settings first.')
+    options.setdefault('npar', options.pop('nproc', 1))
+    options.setdefault('nthread', 1)
     options['gauge_correction'] = any(item.get('view') == 'gauge' for item in signals['analytes'])
     column = options.pop('block_column', 'None')
     if column != 'None':
@@ -983,6 +1003,14 @@ def render(*, bids_dir=''):
     # Remove transient widget values saved by earlier VLAD versions. Streamlit
     # button state is read-only and must never be restored into session state.
     saved_widgets = state.setdefault('widgets', {})
+    legacy_npar = st.session_state.pop('wf_nproc', saved_widgets.pop('wf_nproc', None))
+    if legacy_npar is not None:
+        saved_widgets.setdefault('wf_npar', legacy_npar)
+    options = state.get('randomise', {})
+    if 'npar' in options or 'nproc' in options:
+        saved_widgets.setdefault('wf_npar', options.get('npar', options.get('nproc')))
+    if 'nthread' in options:
+        saved_widgets.setdefault('wf_nthread', options['nthread'])
     for key in list(saved_widgets):
         if _transient_widget(key):
             saved_widgets.pop(key, None)

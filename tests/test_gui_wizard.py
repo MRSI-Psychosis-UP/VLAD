@@ -12,7 +12,7 @@ from streamlit.testing.v1 import AppTest
 
 from test_workflow_guided import GuidedFixture
 from vlad.gui.jobs import JobStore
-from vlad.gui.wizard import STEPS, _command_model_summary, _exclusive_checkbox_roles
+from vlad.gui.wizard import STEPS, _command_model_summary, _exclusive_checkbox_roles, compile_plan
 from vlad.workflow.core import discover_dwi_series
 from vlad.workflow.runner import execute, randomise_command
 
@@ -24,6 +24,10 @@ class GuidedInterfaceTests(GuidedFixture):
         super().setUp()
         env = patch.dict(os.environ, {'VLAD_GUI_STATE_DIR': str(self.base / 'jobs'), 'VLAD_HOME': str(ROOT)})
         env.start(); self.addCleanup(env.stop)
+        for target in ('vlad.gui.wizard.available_cpu_threads',
+                       'vlad.workflow.parallel.available_cpu_threads'):
+            cpu_count = patch(target, return_value=8)
+            cpu_count.start(); self.addCleanup(cpu_count.stop)
         st.cache_resource.clear(); self.addCleanup(st.cache_resource.clear)
 
     def app(self): return AppTest.from_file(str(ROOT / 'src/vlad/gui/app.py'), default_timeout=25).run()
@@ -61,6 +65,68 @@ class GuidedInterfaceTests(GuidedFixture):
         self.assertTrue(corrected)
         self.assertEqual((roles[0]['Confound'], roles[0]['Regressor']), (False, True))
         self.assertEqual((roles[1]['Confound'], roles[1]['Regressor']), (True, False))
+
+    def test_parallel_settings_show_allocation_and_persist_across_pages(self):
+        app = self.app()
+        self.page(app, 4)
+        self.assertEqual(app.number_input(key='wf_npar').value, 4)
+        self.assertEqual(app.number_input(key='wf_nthread').value, 1)
+        self.assertFalse(any(item.key == 'wf_nproc' for item in app.number_input))
+        app.number_input(key='wf_npar').set_value(2)
+        app.number_input(key='wf_nthread').set_value(3).run()
+        self.healthy(app)
+        self.assertTrue(any('2 × 3 = 6 / 8' in item.value for item in app.caption))
+        options = app.session_state['guided_workflow']['randomise']
+        self.assertEqual((options['npar'], options['nthread']), (2, 3))
+        self.assertNotIn('nproc', options)
+        self.page(app, 0)
+        self.page(app, 4)
+        self.assertEqual(app.number_input(key='wf_npar').value, 2)
+        self.assertEqual(app.number_input(key='wf_nthread').value, 3)
+
+    def test_parallel_settings_reject_cpu_overallocation(self):
+        app = self.app()
+        self.page(app, 4)
+        app.number_input(key='wf_nthread').set_value(3).run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any('npar' in item.value and 'nthread' in item.value
+                            for item in app.error))
+        state = self.state()
+        state['randomise'] = dict(app.session_state['guided_workflow']['randomise'])
+        with self.assertRaisesRegex(ValueError, 'npar.*nthread'):
+            compile_plan(state, self.base / 'overallocated')
+        self.assertFalse((self.base / 'overallocated').exists())
+
+    def test_parallel_settings_default_fits_small_cpu_allocation(self):
+        with patch('vlad.gui.wizard.available_cpu_threads', return_value=2):
+            app = self.app()
+            self.page(app, 4)
+        self.assertEqual(app.number_input(key='wf_npar').value, 2)
+        self.assertEqual(app.number_input(key='wf_nthread').value, 1)
+        self.assertTrue(any('2 × 1 = 2 / 2' in item.value for item in app.caption))
+
+    def test_legacy_nproc_widgets_and_plans_migrate_to_npar(self):
+        app = self.app()
+        workflow = app.session_state['guided_workflow']
+        workflow['widgets']['wf_nproc'] = 3
+        workflow['randomise'] = {'nproc': 3, 'permutations': 5000}
+        self.page(app, 4)
+        self.assertEqual(app.number_input(key='wf_npar').value, 3)
+        self.assertNotIn('wf_nproc', app.session_state['guided_workflow']['widgets'])
+        self.assertNotIn('nproc', app.session_state['guided_workflow']['randomise'])
+        state = self.state()
+        state['randomise']['nproc'] = 3
+        plan = compile_plan(state, self.base / 'migrated')
+        self.assertEqual((plan['randomise']['npar'], plan['randomise']['nthread']), (3, 1))
+        self.assertNotIn('nproc', plan['randomise'])
+
+    def test_exhaustive_permutations_need_one_worker_per_test(self):
+        app = self.app()
+        self.page(app, 4)
+        app.number_input(key='wf_nthread').set_value(2)
+        app.number_input(key='wf_nperm').set_value(0).run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any('nthread=1' in item.value for item in app.error))
 
     def test_command_model_summary_counts_regressor_groups(self):
         plan = {'model': {
@@ -404,7 +470,9 @@ class GuidedInterfaceTests(GuidedFixture):
         self.assertIn('8', recap)
         plan = json.loads(plans[0].read_text())
         self.assertEqual(plan['randomise']['permutations'], 4)
-        self.assertEqual(plan['randomise']['nproc'], 4)
+        self.assertEqual(plan['randomise']['npar'], 4)
+        self.assertEqual(plan['randomise']['nthread'], 1)
+        self.assertNotIn('nproc', plan['randomise'])
         self.assertFalse(plan['randomise']['gauge_correction'])
         self.assertEqual(plan['model']['subjects'], self.visits)
         self.assertEqual(plan['model']['coding']['Age']['transform'], 'z-score')

@@ -135,8 +135,14 @@ The command generator has six steps:
    weights, or load a contrast file. Choose **Omnibus ANOVA** for a categorical
    regressor with three or more included groups to test their joint effect.
 5. **Randomise settings** — choose permutations, TFCE, variance smoothing,
-   corrected outputs, seed, exchangeability blocks and the number of maps
-   processed concurrently.
+   corrected outputs, seed and exchangeability blocks. Set **Parallel tests
+   (`npar`)** for the number of maps processed concurrently and **Threads per
+   test (`nthread`)** for CPU workers allocated to each map. Their product must
+   fit the available CPU threads. Above one worker per test, VLAD uses
+   `randomise_parallel` with `FSLSUB_PARALLEL=nthread` to run permutation
+   fragments locally and merge their results. FSL assigns fragment seeds and
+   may adjust the permutation count, so results can differ from a serial run.
+   Exhaustive permutations (`0`) require `nthread=1`.
 6. **Command** — choose the study output folder and run name, then click
    **Generate command**. VLAD validates the complete design, creates the study
    `plans/` and `runs/` parent directories, saves an immutable JSON plan, and
@@ -149,6 +155,10 @@ Copy the generated command and run it in a terminal. It has this form:
 ```bash
 /path/to/VLAD/.venv/bin/python -m vlad workflow --plan /study/plans/MyRun-<hash>.json
 ```
+
+To override the saved CPU allocation, append `--npar 2 --nthread 4`. This runs
+up to two map tests at once with four CPU workers per test and requires at least
+eight available CPU threads. The run's `plan.json` records the allocation used.
 
 The workflow creates `/study/runs/MyRun/` only when that command executes. It
 refuses to overwrite an existing run folder. Choose an output folder outside

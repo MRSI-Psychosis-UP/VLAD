@@ -126,8 +126,10 @@ When it changes, VLAD starts using the new folder and leaves the old one intact.
    **Omnibus ANOVA** runs one F-test of equality across groups, adjusted for any
    selected confounds. VLAD writes `design.fts` and reports corrected F-statistic
    results. Changed model coding requires reviewing the contrasts.
-5. **Randomise settings** — set permutations (5000 by default; 0 is exhaustive),
-   concurrent maps (`nproc`, 4 by default), TFCE and its
+5. **Randomise settings** — set permutations (5000 by default; 0 is exhaustive
+   and requires `nthread=1`),
+   parallel map tests (`npar`, 4 by default or the available CPU threads if fewer)
+   and CPU workers per test (`nthread`, 1 by default), TFCE and its
    H/E/connectivity parameters, voxelwise/uncorrected outputs,
    variance smoothing, seed and optional exchangeability blocks. Repeated
    subjects require an explicitly specified block column or selecting one visit.
@@ -135,12 +137,27 @@ When it changes, VLAD starts using the new folder and leaves the old one intact.
    from TemplateFlow and click **Load TFCE template**. For Watson maps registered
    to FMRIB58, choose `MNI152NLin6Asym_res-02_T1w`. The population mask defines
    the analysis voxels.
-   VLAD prepares images sequentially, then runs at most `nproc` metabolite-level
-   Randomise processes concurrently. Contrasts inside each metabolite process
-   remain sequential. Per-permutation console lines are reduced to compact GUI
-   progress bars. In an interactive terminal, Rich displays one live bar for every
-   metabolite (including queued metabolites). A bar spans all contrasts: with two
-   contrasts, contrast 1 advances it from 0–50% and contrast 2 from 50–100%.
+   VLAD prepares images sequentially, then runs at most `npar` map tests at once.
+   The allocation `npar × nthread` must not exceed the available CPU threads,
+   including CPU affinity and container limits. The settings page shows the
+   allocation; command generation and execution reject an excessive allocation.
+   Older saved plans using `nproc` are still accepted as `npar` with one worker
+   per test.
+
+   With `nthread=1`, each test uses `randomise`, and contrasts within a map run
+   sequentially. Per-permutation console lines are reduced to compact progress
+   bars. In an interactive terminal, Rich displays one live bar for every map,
+   including queued maps. A bar spans all contrasts: with two contrasts,
+   contrast 1 advances it from 0–50% and contrast 2 from 50–100%.
+
+   With `nthread>1`, each test uses `randomise_parallel` and
+   `FSLSUB_PARALLEL=nthread` to split permutations across local processes.
+   This requires the `fsl_sub` shell backend with `run_parallel` enabled.
+   Designs with too few unique permutations to merge safely require `nthread=1`.
+   Each map remains active until FSL merges its fragments; progress is indeterminate
+   during this stage. FSL assigns fragment seeds and may adjust the requested
+   permutation count, so a parallel run can differ from a serial run with the
+   same seed.
    Raw FSL `randomise` commands bypass this
    wrapper and therefore retain FSL's per-permutation output; the GUI does not
    present them as runnable alternatives.
@@ -157,6 +174,10 @@ When it changes, VLAD starts using the new folder and leaves the old one intact.
 
 The headless equivalent is `./vlad workflow --plan /path/to/plan.json`; add
 `--prepare-only` to build matrices, stacks and masks without running Randomise.
+Override saved CPU settings with `--npar N --nthread N`. For example,
+`--npar 2 --nthread 4` runs at most two map tests with four workers each and
+requires at least eight available CPU threads. The run's `plan.json` records the
+effective settings; the original saved plan is retained.
 Use `--report-only` to regenerate the visual report for an existing completed
 run without repeating permutations. Pass `--reference-anatomy /path/to/T1w.nii.gz`
 with `--report-only` to use an anatomical template for the regenerated slices.
