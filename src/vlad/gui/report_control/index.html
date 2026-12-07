@@ -5,7 +5,7 @@ body{font:14px system-ui,sans-serif;margin:0;color:#183448}button,a{display:inli
 <a id="open" target="_blank" rel="noopener" hidden>Open report in new tab</a><p id="status" role="status"></p>
 <script>
 const button=document.getElementById('regenerate'), link=document.getElementById('open'), status=document.getElementById('status');
-let reportWindow=null, pending=null, completed=null, blobUrl=null, folder=null;
+let reportWindow=null, pending=null, completed=null, blobUrl=null, folder=null, method=null;
 function send(type, data={}) { window.parent.postMessage({isStreamlitMessage:true,type,...data},'*'); }
 button.addEventListener('click',()=>{
   // Open synchronously during the click so the browser permits the new tab.
@@ -13,12 +13,12 @@ button.addEventListener('click',()=>{
   if(reportWindow){reportWindow.document.title='Generating VLAD report'; reportWindow.document.body.textContent='Generating report…';}
   pending=String(Date.now())+'-'+Math.random().toString(36).slice(2);
   button.disabled=true; status.textContent='Generating report…';
-  send('streamlit:setComponentValue',{value:{request_id:pending,folder},dataType:'json'});
+  send('streamlit:setComponentValue',{value:{request_id:pending,folder,method},dataType:'json'});
 });
 window.addEventListener('message',event=>{
   if(event.source!==window.parent || !event.data || event.data.type!=='streamlit:render')return;
   const args=event.data.args;
-  if(folder!==args.folder){folder=args.folder;pending=null;}
+  if(folder!==args.folder || method!==args.method){folder=args.folder;method=args.method;pending=null;}
   button.disabled=args.disabled || (pending && args.request_id!==pending);
   if(args.error && args.request_id===pending){
     status.textContent=args.error; if(reportWindow&&!reportWindow.closed)reportWindow.close(); pending=null;

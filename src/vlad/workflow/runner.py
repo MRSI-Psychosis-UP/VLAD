@@ -381,6 +381,9 @@ def validate_plan(plan):
             if not len(selected) or np.linalg.matrix_rank(selected) != len(selected):
                 raise ValueError('Each F-test needs independent contrast rows.')
     options = plan['randomise']
+    from vlad.workflow.multiplicity import METHODS
+    if options.get('multiple_comparisons', 'none') not in METHODS:
+        raise ValueError('Unknown across-test multiple-comparison method.')
     nperm = options['permutations']
     if not isinstance(nperm, int) or nperm < 0: raise ValueError('Permutations must be a nonnegative integer (0 means exhaustive).')
     parallel_settings(options)
@@ -763,6 +766,9 @@ def main(argv=None):
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--npar', type=int, help='Maximum parallel map tests (formerly nproc).')
     parser.add_argument('--nthread', type=int, help='Native permutation threads per test.')
+    from vlad.workflow.multiplicity import METHODS
+    parser.add_argument('--multiple-comparisons', choices=list(METHODS),
+                        help='Across-metabolite/contrast global-test adjustment for the report.')
     parser.add_argument('--report-only', action='store_true',
                         help='Regenerate the visual HTML report for an existing completed run.')
     parser.add_argument('--reference-anatomy', help='Anatomical template NIfTI for a report-only run.')
@@ -784,6 +790,8 @@ def main(argv=None):
         root = project_root()
         os.environ.update(runtime_environment(root, root / 'VLAD_configs.txt'))
         plan = json.loads(args.plan.read_text())
+        if args.multiple_comparisons is not None:
+            plan['randomise']['multiple_comparisons'] = args.multiple_comparisons
         for name in ('npar', 'nthread'):
             value = getattr(args, name)
             if value is not None:

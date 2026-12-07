@@ -23,6 +23,7 @@ from scipy import ndimage
 from vlad.gui.templates import validate_reference_anatomy
 from vlad.workflow.core import local_nifti_path, validate_output_location
 from vlad.workflow.tissues import TISSUES, align_tissue_masks, report_tissue_inputs
+from vlad.workflow.multiplicity import METHODS, adjust_test_pvalues
 
 
 SIGNIFICANCE = .95  # FSL corrected-p maps contain 1-p; display strict p < .05.
@@ -118,8 +119,13 @@ def _slice_figure(image, values, significant, reference, output, title, cmap):
         symmetric_cbar=signed, colorbar=True, cbar_tick_format='%.2g',
         annotate=True, draw_cross=False, title=title,
     )
-    display.savefig(output, dpi=140)
-    display.savefig(Path(output).with_suffix('.svg'), dpi=140)
+    statistic_label = 'F-statistic' if cmap == 'viridis' else 't-statistic'
+    if getattr(display, '_cbar', None) is not None:
+        ticks = display._cbar.ax.get_yticklabels()
+        label_color = ticks[0].get_color() if isinstance(ticks, (list, tuple)) and ticks else 'white'
+        display._cbar.set_label(statistic_label, color=label_color, fontsize=10, labelpad=8)
+    display.savefig(output, dpi=140, bbox_inches='tight', pad_inches=.1)
+    display.savefig(Path(output).with_suffix('.svg'), dpi=140, bbox_inches='tight', pad_inches=.1)
     display.close()
 
 
@@ -300,6 +306,41 @@ def _report_tabs(panels):
             + ''.join(contents) + script)
 
 
+def _across_test_adjustments(summary, output, method):
+    """One global-null p per map, adjusted within each inference family."""
+    if method == 'none':
+        return [None] * len(summary)
+    groups, records, seen = {}, [], set()
+    for result in summary:
+        path = Path(result['map'])
+        kind = next((name for name in ('tfce', 'vox', 'clustere', 'clusterm') if f'_{name}_' in path.name), 'corrected')
+        analyte = result.get('analyte', result['metabolite'])
+        key = (kind, analyte, result['contrast'])
+        if key in seen:
+            raise ValueError('Duplicate metabolite/contrast in the across-test correction family.')
+        seen.add(key)
+        p = 1.
+        if path.is_file():
+            image = nib.load(path)
+            mask = nib.load(Path(output) / analyte / 'population_mask.nii.gz')
+            if image.shape != mask.shape or not np.allclose(image.affine, mask.affine, atol=1e-4, rtol=0):
+                raise ValueError('Corrected map and tested mask grids differ.')
+            values = image.get_fdata()
+            tested = mask.get_fdata() > 0
+            valid = tested & np.isfinite(values)
+            if np.any((values[valid] < 0) | (values[valid] > 1)):
+                raise ValueError('Corrected 1-p values must lie between zero and one.')
+            if valid.any():
+                p = 1. - float(values[valid].max())
+        records.append({'global_p': p, 'family': kind})
+        groups.setdefault(kind, []).append(len(records) - 1)
+    for indices in groups.values():
+        adjusted = adjust_test_pvalues([records[i]['global_p'] for i in indices], method)
+        for i, value in zip(indices, adjusted):
+            records[i].update(adjusted_p=float(value), family_size=len(indices), rejected=bool(value < .05))
+    return records
+
+
 def generate_guided_report(plan, output, summary=None):
     """Generate a tabbed report and reproducible assets without rerunning inference."""
     output = Path(output)
@@ -332,6 +373,10 @@ def generate_guided_report(plan, output, summary=None):
     generated_files, overview = [], []
     dwi = plan['data'].get('modality') == 'DWI'
     map_column = 'DWI series' if dwi else 'Metabolite'
+    method = plan.get('randomise', {}).get('multiple_comparisons', 'none')
+    if method not in METHODS:
+        raise ValueError('Unknown across-test multiple-comparison method.')
+    adjustments = _across_test_adjustments(summary, output, method)
     for row_number, result in enumerate(summary, 1):
         stat_path = Path(result['map'])
         metabolite = result['metabolite']
@@ -341,9 +386,15 @@ def generate_guided_report(plan, output, summary=None):
         tab_label = f'{metabolite} · {contrast} · {kind.upper()}'
         heading = f'<h2>{_escape(metabolite)} · {_escape(contrast)}</h2>'
         if not stat_path.is_file():
-            overview.append({map_column: metabolite, 'Contrast': contrast, 'Corrected map': stat_path.name,
-                             'Significant voxels': '—', 'Tested mask voxels': '—', 'Coverage (%)': '—',
-                             'Report status': 'corrected map missing'})
+            missing_row = {map_column: metabolite, 'Contrast': contrast, 'Corrected map': stat_path.name,
+                           'Significant voxels': '—', 'Tested mask voxels': '—', 'Coverage (%)': '—',
+                           'Report status': 'corrected map missing'}
+            adjustment = adjustments[row_number - 1]
+            if adjustment:
+                missing_row.update({'Global test p': 1., 'Adjusted test p': adjustment['adjusted_p'],
+                                    'Across-test method': METHODS[method], 'Tests in family': adjustment['family_size'],
+                                    'Test survives correction': 'No'})
+            overview.append(missing_row)
             result_panels.append((tab_label, '<section>' + heading + '<p>Corrected map unavailable: '
                                   + _escape(stat_path) + '</p></section>'))
             continue
@@ -360,21 +411,38 @@ def generate_guided_report(plan, output, summary=None):
         population = population_values > 0
         tested_voxels = int(population.sum())
         significant = np.isfinite(corrected_map) & population & (corrected_map > SIGNIFICANCE)
+        within_map_count = int(significant.sum())
+        adjustment = adjustments[row_number - 1]
+        if adjustment and not adjustment['rejected']:
+            significant[:] = False
         voxel_count = int(significant.sum())
         coverage = 100. * voxel_count / tested_voxels
         overview_row = {map_column: metabolite, 'Contrast': contrast, 'Corrected map': stat_path.name,
                         'Significant voxels': voxel_count, 'Tested mask voxels': tested_voxels, 'Coverage (%)': coverage}
         overview.append(overview_row)
+        if adjustment:
+            overview_row.update({'Within-map significant voxels': within_map_count,
+                                 'Global test p': adjustment['global_p'], 'Adjusted test p': adjustment['adjusted_p'],
+                                 'Across-test method': METHODS[method], 'Tests in family': adjustment['family_size'],
+                                 'Test survives correction': 'Yes' if adjustment['rejected'] else 'No'})
         details = dict(analyte=analyte_id, metabolite=metabolite, contrast=contrast, map=str(stat_path),
                        tested_mask_voxels=tested_voxels, voxels_p_lt_0_05=voxel_count,
                        coverage_percent=coverage)
         result_details.append(details)
+        if adjustment:
+            details['across_test_correction'] = adjustment
         counts_note = (f'<p class="meta">{_escape(kind)} corrected map · {voxel_count:,} significant voxels '
                        f'of {tested_voxels:,} tested mask voxels · {coverage:.2f}% coverage. '
                        'Threshold: corrected p &lt; 0.05.</p>')
+        if adjustment:
+            counts_note += (f'<p class="meta">Across-test {_escape(METHODS[method])}: '
+                            f'global p={adjustment["global_p"]:.5g}, adjusted p={adjustment["adjusted_p"]:.5g}; '
+                            f'{adjustment["family_size"]} tests in the {_escape(adjustment["family"])} family. '
+                            f'{within_map_count} voxels pass within-map correction before this test-level decision.</p>')
         if not voxel_count:
             result_panels.append((tab_label, '<section>' + heading + counts_note +
-                                  '<h3>No significant clusters</h3><p>No tested voxel passed corrected p &lt; 0.05.</p></section>'))
+                                  '<h3>No significant clusters</h3><p>No voxels are reported after the selected '
+                                  'within-map and across-test criteria.</p></section>'))
             continue
         significant_maps += 1
         match = re.search(r'_corrp_([tf]stat\d+)\.nii', stat_path.name)
@@ -474,6 +542,10 @@ def generate_guided_report(plan, output, summary=None):
     empty = ('' if significant_maps else '<p>No significant clusters were found in the available corrected maps.</p>')
     formatted_overview = [{**row, 'Coverage (%)': f'{row["Coverage (%)"]:.2f}'
                           if isinstance(row['Coverage (%)'], (int, float)) else row['Coverage (%)']} for row in overview]
+    for row in formatted_overview:
+        for field in ('Global test p', 'Adjusted test p'):
+            if isinstance(row.get(field), (int, float)):
+                row[field] = f'{row[field]:.5g}'
     overview_panel = ('<section><h2>Corrected-map overview</h2>'
                       '<p class="meta">Coverage (%) = significant voxels / tested population-mask voxels × 100. '
                       'Counts use corrected p &lt; 0.05 within each tested mask.</p>' + _table(formatted_overview) + empty + '</section>')
@@ -483,7 +555,14 @@ def generate_guided_report(plan, output, summary=None):
                    f'<p>Design columns: {_escape(", ".join(plan["model"]["columns"]))}</p>{_table(contrasts)}{encoding_note}</section>')
     interpretation_panel = ('<section><h2>Interpretation</h2><p>FSL corrected maps store 1-p. '
                             'Displayed significant voxels satisfy 1-p &gt; 0.95, or corrected p &lt; 0.05. '
-                            'No additional correction across metabolites or contrasts is applied.</p>'
+                            f'Across metabolites and contrasts: {_escape(METHODS[method])}.</p>'
+                            '<p>When selected, across-test adjustment uses one global test p-value per metabolite/contrast: '
+                            'the minimum spatially FWE-corrected voxel p-value in its tested mask. '
+                            'All saved tests, including missing maps assigned p=1, belong to the family; '
+                            'TFCE and voxelwise inference are separate families. Only tests with adjusted p &lt; 0.05 '
+                            'are displayed as significant. This controls test-level hypotheses, not joint voxelwise '
+                            'error across all maps. BH assumes independence or positive dependence; BY allows '
+                            'arbitrary dependence. Raw regression p-values are not used for this correction.</p>'
                             '<p>Slice colors show raw t- or F-statistics within that significance mask, not p-values '
                             'or TFCE-transformed statistics. Extracted regional plots are post-selection descriptive summaries. '
                             'Their shaded bands are 95% pointwise confidence intervals for the fitted mean, not prediction intervals.</p>'
@@ -520,6 +599,7 @@ th{{background:#eef5f7}}.warning{{background:#fff4d6;padding:.8rem;border-left:4
                 'tissue_masks': tissue_paths, 'tissue_source': ('TemplateFlow' if probabilities else 'custom') if tissue_paths else None,
                 'significance': {'corrected_p_operator': '<', 'corrected_p': .05, 'fsl_one_minus_p_operator': '>', 'fsl_one_minus_p': SIGNIFICANCE},
                 'slice_colors': 'raw t/F statistics inside the corrected significance mask',
+                'multiple_comparisons': {'method': method, 'scope': 'global metabolite/contrast tests within inference family'},
                 'tabs': [label for label, _ in panels], 'results': result_details}
     (assets / 'manifest.json').write_text(json.dumps(manifest, indent=2, allow_nan=False) + '\n')
     return manifest

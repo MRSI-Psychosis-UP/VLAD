@@ -867,6 +867,13 @@ def _tfce_slice_template(state):
 
 def settings_page(state):
     st.header('Randomise settings')
+    from vlad.workflow.multiplicity import METHODS
+    st.session_state.setdefault('wf_multiple_comparisons', state.get('randomise', {}).get('multiple_comparisons', 'none'))
+    across_tests = st.selectbox('Across metabolites and contrasts', list(METHODS), format_func=METHODS.get,
+                                key='wf_multiple_comparisons')
+    st.caption('Optional adjustment of global test p-values across metabolites and contrasts, separately for TFCE '
+               'and voxelwise families. TFCE voxelwise correction is retained. BH assumes independence or positive '
+               'dependence; BY allows arbitrary dependence.')
     cpu_limit = available_cpu_threads()
     a, b = st.columns(2)
     with a:
@@ -895,6 +902,7 @@ def settings_page(state):
         extent = d.number_input('Extent exponent E', min_value=0., value=.5, key='wf_tfce_e')
         connectivity = e.selectbox('Connectivity', [6, 26], key='wf_tfce_c')
     state['randomise'] = {'permutations': int(nperm), 'npar': int(npar), 'nthread': int(nthread),
+                          'multiple_comparisons': across_tests,
                           'tfce': tfce, 'voxelwise': voxelwise, 'uncorrected': uncorr,
                           'variance_smoothing': float(smoothing), 'seed': int(seed), 'tfce_h': float(h), 'tfce_e': float(extent),
                           'tfce_c': connectivity, 'block_column': blocks_column}

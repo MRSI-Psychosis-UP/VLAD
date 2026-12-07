@@ -220,9 +220,23 @@ The overview includes the actual number of tested population-mask voxels and
 `Coverage (%) = 100 × significant voxels / tested mask voxels`. Counts and
 plots use strict corrected p < 0.05 (`1-p > 0.95`). The full-precision overview
 is also exported as `report_assets/overview.tsv`.
+**Across metabolites and contrasts** offers None (default), Bonferroni, Holm,
+Benjamini–Hochberg FDR and Benjamini–Yekutieli FDR. Select it in Randomise settings
+or override it when regenerating a saved report. Each metabolite/contrast has one
+global-null p-value: the minimum spatially FWE-corrected p in its tested mask.
+All tests are included, with TFCE and voxelwise output treated as separate
+families. The overview shows global and adjusted p-values, family size and the
+test decision. Significant voxel counts/coverage and clusters are gated by
+adjusted test p < 0.05; within-map counts are retained for comparison.
+This is correction of test-level global hypotheses, not joint voxelwise error
+control across every map. BH assumes independence or positive dependence; BY
+allows arbitrary dependence. These are not adjustments of descriptive regression
+p-values. CLI: `--multiple-comparisons none|bonferroni|holm|fdr_bh|fdr_by`.
+Method definitions follow the [R statistics p.adjust documentation](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/p.adjust.html).
 Each significant result gets up to eight slices in each anatomical plane.
 Slice colors show the matching **raw t- or F-statistic**, masked by corrected
 significance; neither p-values nor TFCE-transformed values determine the color.
+The colorbar is explicitly labelled **t-statistic** or **F-statistic**.
 Beneath the slices, the GM/WM histogram shows those raw statistics. The two
 tissues share bins, with heights shown as percentages within each tissue.
 The subject-level plot shows one point per included subject/session, averaged
