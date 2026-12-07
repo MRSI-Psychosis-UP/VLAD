@@ -54,9 +54,18 @@ When it changes, VLAD starts using the new folder and leaves the old one intact.
    example `z_Glu z_GABA zGlu-zGABA`. The prefix activates gauge correction
    automatically. Plain `Glu` and ratios use raw values. Gauge correction
    requires at least two distinct maps, for example `z_Glu GABA`.
-   Raw stacks, `gauge_term.nii.gz`,
-   per-map group means/z maps and a JSON audit are retained alongside corrected
-   testing inputs.
+   Within each subject, VLAD spatially z-scores each distinct selected input
+   over the intersection of the input population masks (population SD, `ddof=0`).
+   It averages all these z maps, including the target metabolite, into that
+   subject's common gauge, then subtracts that gauge from each z map. No log
+   transform or scaling back to signal units is applied. Raw and `z_` aliases
+   of the same input contribute only once to the gauge.
+   Gauge analyses use the common mask; raw analyses keep their original masks.
+   Raw stacks, 4D `gauge_term.nii.gz` (one volume per subject), per-map 4D
+   `gauge_z.nii.gz`, `gauge_common_mask.nii.gz`, subject-specific means/SDs in
+   `gauge_scaling.tsv`, and a JSON audit are retained alongside corrected inputs.
+   For maps already gauge-corrected before harmonization, select unprefixed
+   metabolite labels to analyze the supplied values directly.
 
    For DWI, choose a derivative folder such as `dwi-preprocessing/`, enter its
    exact shared space label, and optionally enter the filename resolution.

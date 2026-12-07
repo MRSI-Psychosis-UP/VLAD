@@ -1,46 +1,61 @@
-"""Voxelwise gauge correction shared by the guided workflow and tests."""
+"""Spatial standardization and common-gauge subtraction within one subject."""
 
 from __future__ import annotations
 
 import numpy as np
 
 
-def gauge_from_group_means(group_mean):
-    """Compute spatial z maps and their cross-metabolite mean.
+def subject_gauge(maps, mask):
+    """Z-score each metabolite spatially, then subtract their voxelwise mean.
 
-    ``group_mean`` has shape ``(metabolite, X, Y, Z)``.
+    ``maps`` is one subject's ``(metabolite, X, Y, Z)`` array. All metabolites
+    use the same binary, three-dimensional ``mask``. Spatial standard deviations
+    use ``ddof=0``; valid zero-valued voxels are included. The common gauge is
+    the mean of *all* metabolite z maps, including the map being corrected.
+
+    Return ``mean`` and ``std`` vectors, the individual ``z`` maps, the common
+    ``gauge`` map, and ``corrected = z - gauge`` maps. Map outputs are zero
+    outside the mask. Inputs are never modified, and no subject averaging,
+    logarithm, or rescaling back to input units is performed.
     """
-    group_mean = np.asarray(group_mean, dtype=float)
-    if group_mean.ndim != 4 or group_mean.shape[0] == 0:
-        raise ValueError('Gauge group means must have shape (metabolite, X, Y, Z).')
-    met_mean = np.nanmean(group_mean, axis=(1, 2, 3))
-    met_std = np.nanstd(group_mean, axis=(1, 2, 3))
-    with np.errstate(divide='ignore', invalid='ignore'):
-        z = ((group_mean - met_mean[:, None, None, None]) /
-             met_std[:, None, None, None])
-    gauge_term = np.nanmean(z, axis=0)
-    return met_std, z, gauge_term
+    maps = np.asarray(maps, dtype=np.float64)
+    region = np.asarray(mask)
+    if maps.ndim != 4 or maps.shape[0] < 2:
+        raise ValueError('Subject gauge input must contain at least two metabolite maps with shape (metabolite, X, Y, Z).')
+    if region.ndim != 3 or region.shape != maps.shape[1:]:
+        raise ValueError('The subject gauge mask must be 3D and match the metabolite map shape.')
+    if not np.isin(region, (0, 1)).all():
+        raise ValueError('The subject gauge mask must be finite and binary (0 or 1).')
+    region = region.astype(bool)
+    if np.count_nonzero(region) < 2:
+        raise ValueError('Subject gauge correction requires at least two voxels in the analysis mask.')
+    values = maps[:, region]
+    if not np.isfinite(values).all():
+        raise ValueError('Subject gauge correction requires finite metabolite values inside the analysis mask.')
 
-
-def compute_gauge(stack):
-    """Compute the supplied gauge formulation for a full input stack.
-
-    ``stack`` has shape ``(metabolite, subject, X, Y, Z)``.
-    """
-    stack = np.asarray(stack, dtype=float)
-    if stack.ndim != 5 or stack.shape[0] == 0 or stack.shape[1] == 0:
-        raise ValueError('Gauge input must have shape (metabolite, subject, X, Y, Z).')
-    group_mean = np.nanmean(stack, axis=1)
-    met_std, z, gauge_term = gauge_from_group_means(group_mean)
-    return group_mean, met_std, z, gauge_term
-
-
-def correct_map_voxelwise(raw, met_std, gauge_term):
-    """Subtract the scaled gauge term while preserving raw zero voxels."""
-    raw = np.asarray(raw, dtype=float)
-    gauge_term = np.asarray(gauge_term, dtype=float)
-    if raw.shape != gauge_term.shape:
-        raise ValueError('Raw map and gauge term must have the same 3D shape.')
-    corrected = raw - gauge_term * float(met_std)
-    corrected[raw == 0] = 0.0
-    return corrected
+    # Scaling during the calculation avoids overflowing sums or squared values.
+    # It does not change the z-score or the input units of the saved mean/std.
+    scale = np.max(np.abs(values), axis=1)
+    scale = np.where(scale > 0, scale, 1.)
+    scaled = values / scale[:, None]
+    scaled_mean = scaled.mean(axis=1)
+    centered = scaled - scaled_mean[:, None]
+    scaled_std = np.sqrt(np.mean(centered * centered, axis=1))
+    invalid = ~np.isfinite(scaled_std) | (scaled_std <= np.finfo(np.float64).eps)
+    if invalid.any():
+        indices = ', '.join(str(index) for index in np.flatnonzero(invalid))
+        raise ValueError('Subject gauge correction needs nonconstant metabolite maps with nonzero spatial '
+                         f'standard deviation inside the analysis mask (map indices: {indices}).')
+    mean = scaled_mean * scale
+    std = scaled_std * scale
+    if not np.isfinite(std).all() or (std <= 0).any():
+        raise ValueError('Subject gauge spatial standard deviations cannot be represented as finite positive values.')
+    z_values = centered / scaled_std[:, None]
+    gauge_values = z_values.mean(axis=0)
+    z = np.zeros(maps.shape, dtype=np.float64)
+    gauge = np.zeros(region.shape, dtype=np.float64)
+    corrected = np.zeros(maps.shape, dtype=np.float64)
+    z[:, region] = z_values
+    gauge[region] = gauge_values
+    corrected[:, region] = z_values - gauge_values
+    return {'mean': mean, 'std': std, 'z': z, 'gauge': gauge, 'corrected': corrected}

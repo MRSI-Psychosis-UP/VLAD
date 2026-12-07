@@ -402,7 +402,7 @@ def _mrsi_fields(state, folder):
         st.success(message)
     if error := st.session_state.get('wf_metabolite_scan_error'):
         st.warning(error)
-    st.caption('Use Glu for the raw map and z_Glu for gauge correction. Include at least two distinct input maps, for example z_Glu GABA. For a gauge-map difference, include its component maps too, for example z_Glu z_GABA zGlu-zGABA.')
+    st.caption('Use Glu for the supplied map and z_Glu to spatially z-score and remove the common gauge within each subject. Include at least two distinct input maps, for example z_Glu GABA. Use plain labels for inputs already gauge-corrected. For a gauge-map difference, include its component maps too, for example z_Glu z_GABA zGlu-zGABA.')
     a, b = st.columns(2)
     a.text_input('Signal descriptor · desc- (optional)', key='wf_desc')
     b.text_input('Resolution · res- (optional)', key='wf_resolution')

@@ -26,7 +26,7 @@ from vlad.gui.templates import validate_reference_anatomy
 from vlad.native_randomise.build import ensure_threaded_randomise
 from vlad.workflow.core import (NATIVE_SPACES, local_nifti_path, validate_mask_path, validate_output_location,
                                 validate_population_paths)
-from vlad.workflow.gauge import correct_map_voxelwise, gauge_from_group_means
+from vlad.workflow.gauge import subject_gauge
 from vlad.workflow.parallel import available_cpu_threads, parallel_settings
 from vlad.workflow.tissues import align_tissue_masks, align_white_matter, load_white_matter_image, report_tissue_inputs
 
@@ -494,52 +494,80 @@ def _save(data, reference, path):
     nib.save(nib.Nifti1Image(data, reference.affine, header), path)
 
 
-def _apply_gauge_correction(plan, reference, group_means):
-    """Create gauge diagnostics and corrected 4D stacks before inference."""
+def _apply_gauge_correction(plan, reference):
+    """Spatially standardize and remove the common gauge within each subject."""
     output = Path(plan['output_dir'])
     analytes = [item for item in _analytes(plan) if item['operation'] != 'contrast']
-    metabolites = [item['id'] for item in analytes]
     gauge_inputs = {_gauge_key(item): item for item in analytes}
     positions = {key: index for index, key in enumerate(gauge_inputs)}
-    means = np.stack([group_means[item['id']] for item in gauge_inputs.values()])
-    met_std, z_maps, gauge_term = gauge_from_group_means(means)
-    invalid = [item['label'] for item, value in zip(gauge_inputs.values(), met_std)
-               if not np.isfinite(value) or value <= np.finfo(float).eps]
-    if invalid:
-        raise ValueError('Gauge correction needs a finite, nonzero spatial standard deviation for: '
-                         + ', '.join(invalid))
-    if not np.isfinite(gauge_term).any():
-        raise ValueError('Gauge correction produced no finite voxels. Check the selected maps.')
-    _save(gauge_term.astype(np.float32), reference, output / 'gauge_term.nii.gz')
-    metadata = {'enabled': True, 'metabolites': metabolites,
+    populations = {item['id']: nib.load(output / item['id'] / 'population_mask.nii.gz').get_fdata().astype(bool)
+                   for item in _analytes(plan)}
+    common = np.logical_and.reduce([populations[item['id']] for item in analytes])
+    if np.count_nonzero(common) < 2:
+        raise ValueError('Gauge correction needs at least two voxels in the common region of the selected map masks.')
+    _save(common.astype(np.uint8), reference, output / 'gauge_common_mask.nii.gz')
+    subjects = plan['model']['subjects']
+    shape = (*reference.shape, len(subjects))
+    temporary_paths = []
+    raw, z_maps, corrected = {}, {}, {}
+    scaling = []
+    gauge = None
+    try:
+        gauge_path = output / 'gauge_term.npy'
+        temporary_paths.append(gauge_path)
+        gauge = np.lib.format.open_memmap(gauge_path, mode='w+', dtype='float32', shape=shape)
+        for key, item in gauge_inputs.items():
+            directory = output / item['id']
+            raw[key] = np.load(directory / 'stack.npy', mmap_mode='r')
+            for name, arrays in [('gauge_z', z_maps), ('corrected', corrected)]:
+                path = directory / f'{name}.npy'
+                temporary_paths.append(path)
+                arrays[key] = np.lib.format.open_memmap(path, mode='w+', dtype='float32', shape=shape)
+        for index, subject in enumerate(subjects):
+            maps = np.stack([raw[key][..., index] for key in gauge_inputs])
+            try:
+                result = subject_gauge(maps, common)
+            except ValueError as exc:
+                raise ValueError(f'{subject}: {exc}') from exc
+            gauge[..., index] = result['gauge']
+            for key, item in gauge_inputs.items():
+                position = positions[key]
+                z_maps[key][..., index] = result['z'][position]
+                corrected[key][..., index] = result['corrected'][position]
+                scaling.append({'subject_visit': subject, 'map': item['id'],
+                                'spatial_mean': float(result['mean'][position]),
+                                'spatial_std': float(result['std'][position])})
+        _save(gauge, reference, output / 'gauge_term.nii.gz')
+        for item in analytes:
+            key = _gauge_key(item)
+            directory = output / item['id']
+            _save(z_maps[key], reference, directory / 'gauge_z.nii.gz')
+            _save(corrected[key], reference, directory / 'signals.nii.gz')
+            if item.get('view', 'raw') == 'gauge':
+                _save(common.astype(np.uint8), reference, directory / 'population_mask.nii.gz')
+            _emit(f'[{item["label"]}] Per-subject gauge-corrected 4D signal image saved.')
+    finally:
+        raw.clear()
+        z_maps.clear()
+        corrected.clear()
+        del gauge
+        for path in temporary_paths:
+            path.unlink(missing_ok=True)
+        for item in _analytes(plan):
+            (output / item['id'] / 'stack.npy').unlink(missing_ok=True)
+    pd.DataFrame(scaling).to_csv(output / 'gauge_scaling.tsv', sep='\t', index=False)
+    metadata = {'enabled': True, 'algorithm': 'within_subject_spatial_zscore_minus_common_mean',
+                'metabolites': [item['id'] for item in analytes],
+                'unique_gauge_inputs': [item['id'] for item in gauge_inputs.values()],
+                'subjects': subjects, 'ddof': 0, 'includes_target': True,
+                'common_mask': str(output / 'gauge_common_mask.nii.gz'),
+                'mask_voxels': int(common.sum()), 'outside_common_mask': 'zero; excluded from gauge analyses',
                 'analytes': [{'id': item['id'], 'label': item['label']} for item in analytes],
-                'metabolite_spatial_std': {
-                    item['id']: float(met_std[positions[_gauge_key(item)]]) for item in analytes},
-                'formula': 'corrected = raw - gauge_term * metabolite_spatial_std; raw zeros remain zero'}
+                'formula': 'z_m,s(v) = (x_m,s(v) - spatial_mean_m,s) / spatial_std_m,s; '
+                           'g_s(v) = mean_m(z_m,s(v)); corrected_m,s(v) = z_m,s(v) - g_s(v)',
+                'log_transform': False, 'units': 'spatial z-score minus subject common gauge',
+                'scaling': str(output / 'gauge_scaling.tsv')}
     atomic_text(output / 'gauge_metadata.json', json.dumps(metadata, indent=2) + '\n')
-    for analyte in analytes:
-        metabolite = analyte['id']
-        met_index = positions[_gauge_key(analyte)]
-        directory = output / metabolite
-        _save(means[met_index].astype(np.float32), reference,
-              directory / 'gauge_group_mean.nii.gz')
-        _save(z_maps[met_index].astype(np.float32), reference,
-              directory / 'gauge_z.nii.gz')
-        raw_image = nib.load(directory / 'signals_raw.nii.gz')
-        corrected = np.lib.format.open_memmap(
-            directory / 'corrected.npy', mode='w+', dtype='float32',
-            shape=raw_image.shape)
-        population = nib.load(directory / 'population_mask.nii.gz').get_fdata().astype(bool)
-        for index in range(raw_image.shape[3]):
-            raw = np.asanyarray(raw_image.dataobj[..., index], dtype=np.float32)
-            result = correct_map_voxelwise(raw, met_std[met_index], gauge_term)
-            if np.any(population & ~np.isfinite(result)):
-                raise ValueError(f'{metabolite}: gauge correction produced nonfinite values inside the population mask.')
-            corrected[..., index] = np.nan_to_num(result, nan=0., posinf=0., neginf=0.)
-        _save(corrected, reference, directory / 'signals.nii.gz')
-        del corrected
-        (directory / 'corrected.npy').unlink()
-        _emit(f'[{analyte["label"]}] Gauge-corrected 4D signal image saved.')
     for analyte in _analytes(plan):
         if analyte['operation'] != 'contrast':
             continue
@@ -552,6 +580,10 @@ def _apply_gauge_correction(plan, reference, group_means):
         result = np.zeros(component_images[0].shape, dtype=np.float32)
         for component, coefficient in zip(component_images, analyte['coefficients']):
             result += np.asanyarray(component.dataobj, dtype=np.float32) * float(coefficient)
+        population = populations[analyte['id']] & common
+        if not population.any():
+            raise ValueError(f'{analyte["label"]}: no voxels remain in the common gauge region.')
+        _save(population.astype(np.uint8), reference, directory / 'population_mask.nii.gz')
         _save(result, reference, directory / 'signals.nii.gz')
 
 
@@ -596,7 +628,6 @@ def execute(plan, *, prepare_only=False):
         atomic_text(output / 'design.grp', _vest(np.asarray(plan['randomise']['blocks'])[:, None]))
     reference = None
     gauge_enabled = _gauge_enabled(plan)
-    gauge_group_means = {}
     analytes = _analytes(plan)
     modality = plan['data'].get('modality', 'MRSI')
     for analyte in analytes:
@@ -612,8 +643,6 @@ def execute(plan, *, prepare_only=False):
         counts = None
         stack = None
         finite_all = None
-        group_sum = None
-        group_count = None
         for index, row in enumerate(plan['rows']):
             loaded_reference, signal, valid_signal = _load_analyte(row, analyte, reference)
             if reference is None:
@@ -623,9 +652,6 @@ def execute(plan, *, prepare_only=False):
                 stack = np.lib.format.open_memmap(directory / 'stack.npy', mode='w+', dtype='float32', shape=(*image.shape, len(plan['rows'])))
                 counts = np.zeros(image.shape, dtype=np.uint32)
                 finite_all = np.ones(image.shape, dtype=bool)
-                if gauge_enabled:
-                    group_sum = np.zeros(image.shape, dtype=np.float64)
-                    group_count = np.zeros(image.shape, dtype=np.uint32)
                 if mask['mode'] == 'precomputed':
                     supplied = _load(local_nifti_path(mask['precomputed'][met]), image).get_fdata(dtype=np.float32)
                     if not np.isfinite(supplied).all() or not np.isin(supplied, [0, 1]).all() or not supplied.any():
@@ -634,9 +660,6 @@ def execute(plan, *, prepare_only=False):
                     wm = mask['white_matter']
                     white_matter = align_white_matter(local_nifti_path(wm['path']), image, probability=wm['probability'])
             finite_all &= valid_signal
-            if gauge_enabled:
-                group_sum[valid_signal] += signal[valid_signal]
-                group_count[valid_signal] += 1
             if mask['mode'] in ('coverage', 'white_matter'):
                 good = valid_signal & (signal != 0)
                 if white_matter is not None:
@@ -673,20 +696,15 @@ def execute(plan, *, prepare_only=False):
         _save(population, reference, directory / 'population_mask.nii.gz')
         signal_name = 'signals_raw.nii.gz' if gauge_enabled else 'signals.nii.gz'
         _save(stack, reference, directory / signal_name)
-        if gauge_enabled:
-            gauge_group_means[met] = np.divide(
-                group_sum, group_count,
-                out=np.full(image.shape, np.nan, dtype=np.float64),
-                where=group_count > 0,
-            )
         del stack
-        (directory / 'stack.npy').unlink()
+        if not gauge_enabled:
+            (directory / 'stack.npy').unlink()
         if prepare_only:
             _emit(f'[{label}] Preparation complete (analysis not requested).')
             continue
     if gauge_enabled:
-        _emit('Computing voxelwise gauge correction across selected metabolites.')
-        _apply_gauge_correction(plan, reference, gauge_group_means)
+        _emit('Computing spatial z-scores and the common gauge separately for each subject.')
+        _apply_gauge_correction(plan, reference)
     summary = []
     _, result_labels = _statistic_outputs(model)
     if not prepare_only:

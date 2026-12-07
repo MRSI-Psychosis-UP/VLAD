@@ -189,8 +189,11 @@ runs/<run-name>/
     └── randomise_*.nii.gz
 ```
 
-When gauge correction is enabled, raw stacks, the shared `gauge_term.nii.gz`,
-per-map group means, z maps and audit metadata are also retained. The HTML report
+When gauge correction is enabled, each subject's metabolite maps are spatially
+z-scored within their common mask. VLAD subtracts the mean of all selected z maps
+from each z map, independently for every subject, without a log transform.
+Raw stacks, the subject-specific 4D `gauge_term.nii.gz`, per-map 4D z maps,
+the common mask, per-subject means/SDs and audit metadata are retained. The HTML report
 contains up to eight slices in each anatomical plane, connected-cluster tables
 and descriptive subject-level plots for significant corrected maps. With
 matching GM and WM maps, a histogram below the slices shows the raw

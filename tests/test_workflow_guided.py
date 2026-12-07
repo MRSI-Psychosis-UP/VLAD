@@ -23,7 +23,6 @@ from vlad.workflow.core import (read_covariates, discover_metabolites, scan_sign
 from vlad.workflow.runner import (execute, randomise_command, validate_plan,
                                   _run_randomise, _emit_progress,
                                   _metabolite_progress)
-from vlad.workflow.gauge import compute_gauge, correct_map_voxelwise
 import vlad.workflow.runner as workflow_runner
 from vlad.gui.jobs import parse_progress
 
@@ -484,22 +483,21 @@ class GuidedWorkflowTests(GuidedFixture):
         self.assertIn('CrPCr', rendered)
         self.assertNotIn('Starting permutation', rendered)
 
-    def test_gauge_formula_and_zero_preservation(self):
-        stack = np.asarray([
-            [[[[-1., 0.], [1., 2.]]], [[[0., 0.], [2., 4.]]]],
-            [[[[2., 3.], [4., 5.]]], [[[4., 5.], [6., 7.]]]],
-        ])
-        group_mean, met_std, z, gauge = compute_gauge(stack)
-        expected_mean = np.nanmean(stack, axis=1)
-        expected_std = np.nanstd(expected_mean, axis=(1, 2, 3))
-        expected_z = ((expected_mean - np.nanmean(expected_mean, axis=(1, 2, 3))[:, None, None, None]) /
-                      expected_std[:, None, None, None])
-        np.testing.assert_allclose(group_mean, expected_mean)
-        np.testing.assert_allclose(met_std, expected_std)
-        np.testing.assert_allclose(z, expected_z)
-        np.testing.assert_allclose(gauge, np.nanmean(expected_z, axis=0))
-        corrected = correct_map_voxelwise(stack[0, 0], met_std[0], gauge)
-        self.assertEqual(corrected[0, 0, 1], 0.)
+    def test_gauge_does_not_mix_subjects(self):
+        plan = self.plan()
+        plan['randomise']['gauge_correction'] = True
+        execute(plan, prepare_only=True)
+        before = nib.load(self.base / 'output/NAA/signals.nii.gz').get_fdata()
+        path = plan['rows'][0]['images']['NAA']
+        values = nib.load(path).get_fdata()[::-1].copy()
+        nib.save(nib.Nifti1Image(values, np.eye(4)), path)
+        second = self.plan()
+        second['output_dir'] = str(self.base / 'changed-subject')
+        second['randomise']['gauge_correction'] = True
+        execute(second, prepare_only=True)
+        after = nib.load(self.base / 'changed-subject/NAA/signals.nii.gz').get_fdata()
+        self.assertFalse(np.allclose(before[..., 0], after[..., 0]))
+        np.testing.assert_array_equal(before[..., 1:], after[..., 1:])
 
     def test_gauge_correction_saves_raw_corrected_and_diagnostic_images(self):
         plan = self.plan()
@@ -510,26 +508,32 @@ class GuidedWorkflowTests(GuidedFixture):
             directory = self.base / 'output' / metabolite
             self.assertTrue((directory / 'signals_raw.nii.gz').is_file())
             self.assertTrue((directory / 'signals.nii.gz').is_file())
-            self.assertTrue((directory / 'gauge_group_mean.nii.gz').is_file())
             self.assertTrue((directory / 'gauge_z.nii.gz').is_file())
             raw = nib.load(directory / 'signals_raw.nii.gz').get_fdata()
-            raw_stacks.append(np.moveaxis(raw, -1, 0))
-        group_mean, met_std, z, gauge = compute_gauge(np.stack(raw_stacks))
-        np.testing.assert_allclose(nib.load(self.base / 'output/gauge_term.nii.gz').get_fdata(),
-                                   gauge, rtol=1e-5, atol=1e-6)
+            raw_stacks.append(raw)
+        mask = nib.load(self.base / 'output/gauge_common_mask.nii.gz').get_fdata().astype(bool)
+        values = np.stack(raw_stacks)[:, mask, :]
+        means = values.mean(axis=1, keepdims=True)
+        std = values.std(axis=1, keepdims=True)
+        z = (values - means) / std
+        gauge = z.mean(axis=0)
+        gauge_image = nib.load(self.base / 'output/gauge_term.nii.gz')
+        self.assertEqual(gauge_image.shape, (*mask.shape, len(plan['rows'])))
+        np.testing.assert_allclose(gauge_image.get_fdata()[mask], gauge, rtol=1e-5, atol=1e-6)
         for index, metabolite in enumerate(plan['data']['metabolites']):
             directory = self.base / 'output' / metabolite
-            np.testing.assert_allclose(nib.load(directory / 'gauge_group_mean.nii.gz').get_fdata(),
-                                       group_mean[index], rtol=1e-5, atol=1e-6)
-            np.testing.assert_allclose(nib.load(directory / 'gauge_z.nii.gz').get_fdata(),
+            np.testing.assert_allclose(nib.load(directory / 'gauge_z.nii.gz').get_fdata()[mask],
                                        z[index], rtol=1e-5, atol=1e-6)
-            raw = nib.load(directory / 'signals_raw.nii.gz').get_fdata()
             corrected = nib.load(directory / 'signals.nii.gz').get_fdata()
-            expected = np.stack([correct_map_voxelwise(raw[..., subject], met_std[index], gauge)
-                                 for subject in range(raw.shape[-1])], axis=-1)
-            np.testing.assert_allclose(corrected, expected, rtol=1e-5, atol=1e-6)
+            np.testing.assert_allclose(corrected[mask], z[index] - gauge, rtol=1e-5, atol=1e-6)
+            self.assertTrue(np.all(corrected[~mask] == 0))
         metadata = json.loads((self.base / 'output/gauge_metadata.json').read_text())
         self.assertEqual(metadata['metabolites'], plan['data']['metabolites'])
+        self.assertEqual(metadata['algorithm'], 'within_subject_spatial_zscore_minus_common_mean')
+        self.assertTrue(metadata['includes_target'])
+        self.assertFalse(metadata['log_transform'])
+        scaling = pd.read_csv(self.base / 'output/gauge_scaling.tsv', sep='\t')
+        self.assertEqual(len(scaling), len(plan['rows']) * len(plan['data']['metabolites']))
 
         one = self.plan()
         one['data']['metabolites'] = ['NAA']
