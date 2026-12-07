@@ -375,6 +375,32 @@ def validate_population_paths(mapping, metabolites, space, resolution='', *, ref
     return paths
 
 
+def population_masks_from_folder(folder, analytes) -> dict:
+    """Find a common mask or unique output/source masks in one processing folder."""
+    root = local_nifti_path(folder)
+    common = [root / name for name in ('analysis_mask.nii.gz', 'analysis_mask.nii')
+              if (root / name).is_file()]
+    if len(common) > 1:
+        raise ValueError('Several analysis masks are present. Select each population mask explicitly.')
+    if common:
+        return {item['id']: str(common[0].absolute()) for item in analytes}
+    mask_folder = root / 'group' / 'qmask'
+    if not mask_folder.is_dir():
+        raise ValueError('No analysis_mask.nii.gz or group/qmask folder exists in the selected signal folder.')
+    candidates = [image_entities(path) for path in sorted(mask_folder.iterdir())
+                  if path.is_file() and path.name.lower().endswith(('.nii', '.nii.gz'))]
+    mapping = {}
+    for item in analytes:
+        matches = [entry for entry in candidates if entry.entities.get('met') == item['id']]
+        if not matches and item['operation'] == 'identity' and len(item['components']) == 1:
+            matches = [entry for entry in candidates if entry.entities.get('met') == item['components'][0]]
+        if len(matches) != 1:
+            raise ValueError(f'{item["label"]}: found {len(matches)} masks in {mask_folder}. '
+                             'Choose a population mask explicitly for this output.')
+        mapping[item['id']] = str(matches[0].path.absolute())
+    return mapping
+
+
 def build_model(frame: pd.DataFrame, roles: list[dict], centre=True) -> dict:
     """Intercept, confounds, then tested regressors: the displayed order is exact."""
     included = [row for row in roles if row['Include']]

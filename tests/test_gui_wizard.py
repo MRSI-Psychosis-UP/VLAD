@@ -416,7 +416,7 @@ class GuidedInterfaceTests(GuidedFixture):
         self.assertIn('2 matches', matched['rows'][0]['issues'][0])
         self.assertFalse(matched['rows'][3]['complete'])
         table = next(widget.value for widget in app.data_editor if 'Images found' in widget.value)
-        self.assertEqual(table.loc[0, 'Status'], '🟢 Included')
+        self.assertEqual(table.loc[0, 'Status'], '🟠 Check NIfTI')
         self.assertEqual(table.loc[3, 'Status'], '🔴 Missing NIfTI')
 
     def test_default_workflow_has_six_steps_and_preserves_inputs_across_pages(self):

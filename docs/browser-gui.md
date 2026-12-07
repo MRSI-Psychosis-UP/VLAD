@@ -98,6 +98,13 @@ When it changes, VLAD starts using the new folder and leaves the old one intact.
    subject, all criteria must pass. The population mask retains a voxel when
    at least the chosen percentage of the **final included subjects** passes.
    Supplied population masks are used directly, after binary/grid validation.
+   If the selected signal folder contains `analysis_mask.nii.gz` or
+   `group/qmask/`, **Use masks from signal folder** selects Precomputed masks,
+   fills the paths for all outputs and checks their headers. It uses only that
+   processing folder; it does not choose among multiple preprocessing branches.
+   When a parent folder contains several versions of each signal map, choose
+   one branch folder or set **Signal descriptor** to that branch's descriptor.
+   Load the matching branch's `covars.tsv` to use its recorded cohort.
    **Load masks** compares the NIfTI shape and affine with an included signal
    image for each selected output. Filename `space-`, `res-`, and `met-` labels
    do not determine compatibility; a source-metabolite mask can also be used

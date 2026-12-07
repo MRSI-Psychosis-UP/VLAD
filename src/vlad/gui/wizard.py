@@ -20,7 +20,7 @@ from vlad.gui.templates import (_cache_home, fetch_anatomical_image, fsl_white_m
                                 tissue_probabilities,
                                 white_matter_probability)
 from vlad.workflow.core import (build_model, discover_dwi_series, discover_metabolites, dwi_grouped_series_label,
-                                index_images, parse_contrast_text, read_covariates, scan_signals, scan_quality, signature,
+                                index_images, parse_contrast_text, population_masks_from_folder, read_covariates, scan_signals, scan_quality, signature,
                                 validate_mask_path, validate_output_location, validate_population_paths)
 from vlad.workflow.parallel import available_cpu_threads, parallel_settings
 from vlad.workflow.runner import validate_plan
@@ -182,6 +182,7 @@ def _table_data(state, *, quality=False):
     table.insert(0, 'Exclude', [index in manual_exclusions for index in range(len(frame))])
     table.insert(1, 'Status', [
         '🔴 Excluded' if index in manual_exclusions else '🔴 Missing NIfTI' if visit in missing else
+        '🟠 Check NIfTI' if keep and signals and not found.get(visit, {}).get('complete', False) else
         '🟢 Included' if keep else '🟠 Filtered'
         for index, (visit, keep) in enumerate(zip(state['visits'], included))
     ])
@@ -230,6 +231,12 @@ def _table(state, *, quality=False, editable=True):
             audit = selection['audit']
             included_visits = set(audit.loc[audit['included'], 'subject_visit'])
             summary += f' ({len(incomplete & included_visits)} included)'
+            ambiguous = [row for row in signals['rows']
+                         if row['visit'] in included_visits and not row['complete'] and not row.get('missing', False)]
+            if ambiguous and signals['config'].get('modality', 'MRSI') == 'MRSI':
+                st.warning(f'{len(ambiguous)} included observations have multiple matching signal maps. '
+                           'In Data, choose one processing folder or set Signal descriptor to select one map version, '
+                           'then click Load NIfTI paths. See Matching details in the table to inspect the matches.')
         with st.expander('Inspect matched file paths'):
             dwi = signals['config'].get('modality') == 'DWI'
             labels = {item['id']: item['label'] for item in signals['analytes']} if dwi else {}
@@ -534,6 +541,39 @@ def _dwi_white_matter_input(state):
     return {}
 
 
+def _population_mask_references(state, signals):
+    audit = _selection(state)['audit']
+    included = set(audit.loc[audit['included'], 'subject_visit'])
+    rows = [row for row in signals['rows'] if row['visit'] in included and row['complete']]
+    if not rows:
+        raise ValueError('No included signal images have complete matches. In Data, select one processing '
+                         'folder or set Signal descriptor to select one map version, then Load NIfTI paths.')
+    return {item['id']: rows[0]['images'][item['components'][0]] for item in signals['analytes']}
+
+
+def _use_masks_from_signal_folder(state):
+    """Button callback runs before the mode and individual path widgets render."""
+    state.pop('mask_check', None)
+    state.pop('population_mask_error', None)
+    state.pop('population_mask_error_identity', None)
+    try:
+        signals = _signals(state)
+        if not signals:
+            raise ValueError('Load NIfTI paths for the current Data settings first.')
+        references = _population_mask_references(state, signals)
+        mapping = population_masks_from_folder(state['data']['folder'], signals['analytes'])
+        paths = validate_population_paths(mapping, mapping, state['data']['space'],
+                                          state['data'].get('resolution', ''), references=references)
+        st.session_state['wf_mask_mode'] = 'Precomputed mask per metabolite'
+        for name, path in paths.items():
+            st.session_state[f'wf_mask_{name}'] = path
+        state['mask'] = {'mode': 'precomputed', 'modality': 'MRSI', 'coverage': 100., 'precomputed': paths}
+        state['mask_check'] = _mask_identity(state)
+    except (OSError, ValueError) as exc:
+        state['population_mask_error'] = str(exc)
+        state['population_mask_error_identity'] = signature(_paths(state['data']))
+
+
 def mask_page(state):
     st.header('Population mask')
     signals = _signals(state)
@@ -541,6 +581,14 @@ def mask_page(state):
         st.info('First load the covariate table and NIfTI paths in Data.')
         return
     dwi = state['data'].get('modality') == 'DWI'
+    folder = Path(state['data']['folder']).expanduser()
+    if not dwi and (any((folder / name).is_file() for name in ('analysis_mask.nii.gz', 'analysis_mask.nii'))
+                    or (folder / 'group' / 'qmask').is_dir()):
+        st.info('Saved population masks are available in this signal folder. Load them to use precomputed masks.')
+        st.button('Use masks from signal folder', on_click=_use_masks_from_signal_folder, args=(state,))
+    if (not dwi and state.get('population_mask_error')
+            and state.get('population_mask_error_identity') == signature(_paths(state['data']))):
+        st.error(state['population_mask_error'])
     modes = ({'Common nonzero coverage': 'coverage', 'White matter with common coverage': 'white_matter',
               'Precomputed mask per DWI series': 'precomputed'}
              if dwi else {'Construct from quality maps': 'quality', 'Precomputed mask per metabolite': 'precomputed'})
@@ -559,12 +607,9 @@ def mask_page(state):
         state['mask'] = mask
         if st.button('Load masks', type='primary'):
             state.pop('mask_check', None)
-            audit = _selection(state)['audit']
-            included = set(audit.loc[audit['included'], 'subject_visit'])
-            rows = [row for row in signals['rows'] if row['visit'] in included and row['complete']]
-            if not rows:
-                raise ValueError('Load and include complete signal images in Data before checking population masks.')
-            references = {item['id']: rows[0]['images'][item['components'][0]] for item in signals['analytes']}
+            state.pop('population_mask_error', None)
+            state.pop('population_mask_error_identity', None)
+            references = _population_mask_references(state, signals)
             validate_population_paths(mapping, mapping, state['data']['space'], state['data']['resolution'],
                                       references=references)
             state['mask_check'] = _mask_identity(state)
