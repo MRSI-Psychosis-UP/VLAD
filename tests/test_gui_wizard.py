@@ -52,6 +52,18 @@ class GuidedInterfaceTests(GuidedFixture):
         with patch('nibabel.load', side_effect=AssertionError('Path discovery must not open images')):
             self.click(app, 'Load NIfTI paths')
 
+    def test_load_covariates_ignores_a_trailing_empty_tab_separated_record(self):
+        with self.table.open('a') as stream:
+            stream.write('\t\t\t\n')
+        original = self.table.read_bytes()
+        app = self.app()
+        app.text_input(key='wf_covars').set_value(str(self.table)).run()
+        self.click(app, 'Load covariates')
+        state = app.session_state['guided_workflow']
+        self.assertEqual(len(state['frame']), 8)
+        self.assertEqual(state['visits'], self.visits)
+        self.assertEqual(self.table.read_bytes(), original)
+
     def test_model_checkbox_roles_are_mutually_exclusive(self):
         previous = [
             {'Include': True, 'Name': 'Age', 'Type': 'Numeric',

@@ -149,6 +149,42 @@ class GuidedWorkflowTests(GuidedFixture):
         with self.assertRaisesRegex(ValueError, 'uses participant_id, not subject_id'):
             read_covariates(wrong)
 
+    def test_covariates_ignore_only_completely_empty_records_without_changing_the_tsv(self):
+        lines = self.table.read_text().splitlines(keepends=True)
+        for name, payload in (
+                ('trailing', ''.join(lines) + '\t\t\t\n'),
+                ('internal_whitespace', ''.join(lines[:4]) + ' \t \t \t \n' + ''.join(lines[4:]))):
+            with self.subTest(name=name):
+                path = self.base / f'{name}.tsv'
+                path.write_text(payload)
+                original = path.read_bytes()
+                frame, visits, subject, session = read_covariates(path)
+                pd.testing.assert_frame_equal(frame, self.frame)
+                self.assertEqual(visits, self.visits)
+                self.assertEqual((subject, session), (self.subject, self.session))
+                self.assertEqual(frame.index.tolist(), list(range(len(self.frame))))
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_covariates_keep_rejecting_populated_records_with_missing_identifiers(self):
+        original = self.table.read_text()
+        for record in ('\tses-02\t35\tM\n', 'sub-009\t\t35\tM\n', '\t\t35\tM\n'):
+            with self.subTest(record=record):
+                path = self.base / 'missing-identifiers.tsv'
+                path.write_text(original + '\t\t\t\n' + record)
+                with self.assertRaisesRegex(ValueError, 'missing identifiers'):
+                    read_covariates(path)
+
+    def test_covariates_reject_duplicate_visits_and_tables_containing_only_blank_records(self):
+        lines = self.table.read_text().splitlines(keepends=True)
+        for name, payload in (
+                ('duplicate', ''.join(lines) + '\t\t\t\n' + lines[1]),
+                ('empty', lines[0] + '\t\t\t\n \t \t \t \n')):
+            with self.subTest(name=name):
+                path = self.base / f'{name}.tsv'
+                path.write_text(payload)
+                with self.assertRaisesRegex(ValueError, 'unique, nonempty'):
+                    read_covariates(path)
+
     def test_covariate_path_errors_are_explicit_instead_of_reading_dot(self):
         with self.assertRaisesRegex(ValueError, 'Choose a covariates TSV'):
             read_covariates('')

@@ -146,6 +146,11 @@ def read_covariates(path) -> tuple[pd.DataFrame, list[str], str, str]:
         detail = (' The guided workflow uses participant_id, not subject_id.'
                   if 'participant_id' in missing and 'subject_id' in frame.columns else '')
         raise ValueError('The covariates TSV needs participant_id and session_id columns.' + detail)
+    # Spreadsheet exports can end with delimiter-only or whitespace-only rows.
+    # pandas skips blank lines, but retains these as records with empty cells.
+    # Ignore only wholly empty records; populated rows still need valid IDs.
+    empty = frame.apply(lambda column: column.str.strip().eq('')).all(axis=1)
+    frame = frame.loc[~empty].reset_index(drop=True)
     subject, session = required
     labels = [visit_label(a, b) for a, b in zip(frame[subject], frame[session])]
     if not labels or len(labels) != len(set(labels)):
