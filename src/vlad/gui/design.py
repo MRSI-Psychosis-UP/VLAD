@@ -84,7 +84,7 @@ def _subject_visit(subject, visit=None, visit_column: str | None = None) -> str:
 
 def missing_covariate_values(series: pd.Series) -> pd.Series:
     """Identify empty covariate cells and textual missing-value markers."""
-    return series.isna() | series.astype(str).str.strip().isin({"", "n/a", "nan", "NA"})
+    return series.isna() | series.astype(str).str.strip().str.casefold().isin({"", "n/a", "nan", "na"})
 
 
 def filter_rows(frame: pd.DataFrame, subject_column: str, visit_column: str | None = None,

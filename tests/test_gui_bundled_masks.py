@@ -1,5 +1,7 @@
 """Use fitted masks bundled with a signal derivative through the GUI."""
+import json
 import os
+from pathlib import Path
 import shutil
 from unittest.mock import patch
 
@@ -134,3 +136,41 @@ class BundledMaskInterfaceTests(GuidedFixture):
         self.assertTrue(all(row['complete'] for row in app.session_state['guided_workflow']['signals']['rows']))
         table = next(widget.value for widget in app.data_editor if 'Images found' in widget.value)
         self.assertEqual(table['Status'].tolist(), ['🟢 Included'] * len(self.visits))
+
+    def test_bundled_mask_choice_survives_navigation_and_replaces_generated_quality_command(self):
+        mask = self.common_mask()
+        app = self.gauge_data()
+        self.click(app, 'Load quality paths')
+        for step in (2, 3, 4, 5):
+            self.page(app, step)
+        app.text_input(key='wf_output').set_value(str(self.base / 'study'))
+        app.text_input(key='wf_run_name').set_value('BundledMasks').run()
+        self.click(app, 'Generate command')
+        old_path = Path(app.session_state['guided_workflow']['generated_command']['plan_path'])
+        old_bytes = old_path.read_bytes()
+        self.assertEqual(json.loads(old_bytes)['mask']['mode'], 'quality')
+
+        self.page(app, 1)
+        self.assertNotIn('generated_command', app.session_state['guided_workflow'])
+        self.click(app, 'Use masks from signal folder')
+        for step in (2, 0, 1):
+            self.page(app, step)
+            self.assertEqual(app.session_state['guided_workflow']['mask']['mode'], 'precomputed')
+        self.assertEqual(app.radio(key='wf_mask_mode').value, 'Precomputed mask per metabolite')
+        for key in ('wf_mask_z-NAA', 'wf_mask_z-CrPCr'):
+            self.assertEqual(app.text_input(key=key).value, str(mask))
+        for step in (2, 3, 4, 5):
+            self.page(app, step)
+            self.assertEqual(app.session_state['guided_workflow']['mask']['mode'], 'precomputed')
+        self.assertFalse(app.code)
+        self.click(app, 'Generate command')
+        new_path = Path(app.session_state['guided_workflow']['generated_command']['plan_path'])
+        self.assertNotEqual(new_path, old_path)
+        plan = json.loads(new_path.read_text())
+        self.assertEqual(plan['mask']['mode'], 'precomputed')
+        self.assertEqual(plan['mask']['precomputed'], {'z-NAA': str(mask), 'z-CrPCr': str(mask)})
+        self.assertTrue(all(not row['quality'] for row in plan['rows']))
+        self.assertFalse(any(any(f'_desc-{desc}_' in path for desc in ('snr', 'fwhm', 'crlb'))
+                             for path in plan['sources']))
+        self.assertEqual(old_path.read_bytes(), old_bytes)
+        self.assertIn(str(new_path), app.code[0].value)

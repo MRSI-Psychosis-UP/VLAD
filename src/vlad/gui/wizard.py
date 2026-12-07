@@ -731,7 +731,7 @@ def model_page(state):
     if 'roles' not in state:
         default = next((name for name in ('Age', 'age', 'Diag', 'Group', 'Score') if name in measured), measured[0])
         state['roles'] = [{'Include': name == default, 'Name': name,
-            'Type': _default_model_type(state['frame'][name]),
+            'Type': _default_model_type(selection['frame'][name]),
             'Confound': False, 'Regressor': name == default, 'Reference': ''} for name in measured]
     for row in state['roles']:
         row.setdefault('Z-score', False)
