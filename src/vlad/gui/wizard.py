@@ -20,7 +20,7 @@ from vlad.gui.templates import (_cache_home, fetch_anatomical_image, fsl_white_m
                                 tissue_probabilities,
                                 white_matter_probability)
 from vlad.workflow.core import (build_model, discover_dwi_series, discover_metabolites, dwi_grouped_series_label,
-                                parse_contrast_text, read_covariates, scan_signals, scan_quality, signature,
+                                index_images, parse_contrast_text, read_covariates, scan_signals, scan_quality, signature,
                                 validate_mask_path, validate_output_location, validate_population_paths)
 from vlad.workflow.parallel import available_cpu_threads, parallel_settings
 from vlad.workflow.runner import validate_plan
@@ -79,14 +79,37 @@ def _scan_metabolite_folder(folder):
             'resolution': st.session_state.get('wf_resolution', ''),
         }
         labels = discover_metabolites(folder, **selectors)
+        hint = ''
+        if not labels:
+            # Distinguish a selector mismatch from an empty folder. Only subject
+            # maps are candidates here; group masks can also have met- labels.
+            images = [entry for entry in index_images(folder)
+                      if all(entry.entities.get(key) for key in ('met', 'sub', 'ses'))]
+            space = str(selectors['space']).strip().removeprefix('space-')
+            resolution = str(selectors['resolution']).strip().removeprefix('res-')
+            matching_grid = [entry for entry in images
+                             if (not space or entry.entities.get('space') == space)
+                             and (not resolution or entry.entities.get('res') == resolution)]
+            if matching_grid:
+                descriptors = sorted({entry.entities.get('desc', '') for entry in matching_grid})
+                available = ', '.join(value or '(no desc- label)' for value in descriptors)
+                hint = (' Metabolite maps are present, but the Signal descriptor does not match. '
+                        f'Available descriptors for this space and resolution: {available}. '
+                        'Set Signal descriptor to the matching value')
+                hint += ' or clear that field, then scan again.' if len(descriptors) == 1 else ', then scan again.'
+            elif images:
+                available = sorted({f'space={entry.entities.get("space", "(none)")}, '
+                                    f'resolution={entry.entities.get("res", "(none)")}' for entry in images})
+                hint = (' Metabolite maps are present on other grids. Available space/resolution settings: '
+                        + '; '.join(available[:6]) + '. Update Space or Resolution, then scan again.')
     except (OSError, ValueError) as exc:
         st.session_state['wf_metabolite_scan_error'] = str(exc)
         return
     if not labels:
         active = ', '.join(f'{key}={value}' for key, value in selectors.items() if value)
         st.session_state['wf_metabolite_scan_error'] = (
-            'No met- labels were found in NIfTI filenames under this folder'
-            + (f' for {active}.' if active else '.'))
+            'No metabolite maps match the current settings'
+            + (f' ({active}).' if active else '.') + hint)
         return
     derived = [item for item in re.split(r'[,\s]+', st.session_state.get('wf_metabolites', ''))
                if '/' in item or re.match(r'^z_?[A-Z]', item)]

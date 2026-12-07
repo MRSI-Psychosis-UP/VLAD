@@ -30,7 +30,11 @@ When it changes, VLAD starts using the new folder and leaves the old one intact.
    labels, with optional `desc-` and `res-` selectors. Once the image folder is
    set, **Scan folder** proposes the distinct `met-` labels found recursively in
    NIfTI filenames that also match the current `space-`, `desc-`, and optional
-   `res-` selectors; the proposed list remains editable. **Load NIfTI paths** only
+   `res-` selectors; the proposed list remains editable. The signal descriptor
+   must match the filename's exact `desc-` value. If a scan finds maps with a
+   different descriptor, it lists the available values; choose the matching one
+   or clear the optional descriptor when the folder contains a single version.
+   **Load NIfTI paths** only
    searches filenames; it does not open NIfTI headers or voxel arrays. Each
    subject/session gets a green **✅ Images found** mark only when every selected
    metabolite has exactly one match. Missing or ambiguous matches show **❌** and

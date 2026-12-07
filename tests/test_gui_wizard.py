@@ -704,6 +704,40 @@ class GuidedInterfaceTests(GuidedFixture):
         self.assertTrue(any('Found 2 metabolite labels' in item.value for item in app.success))
         self.assertTrue(any('current space, descriptor and resolution' in item.value for item in app.success))
 
+    def test_scan_explains_a_descriptor_mismatch_and_loading_works_after_clearing_it(self):
+        folder = self.base / 'harmonized'
+        folder.mkdir()
+        descriptor = 'logMeanOnlyCombatLog'
+        for source in self.inputs.glob('*_desc-signal_mrsi.nii.gz'):
+            target = folder / source.name.replace('_desc-signal_', f'_desc-{descriptor}_')
+            target.write_bytes(source.read_bytes())
+        app = self.app()
+        app.text_input(key='wf_covars').set_value(str(self.table)).run()
+        self.click(app, 'Load covariates')
+        app.text_input(key='wf_images').set_value(str(folder))
+        app.text_input(key='wf_space').set_value('MNI')
+        app.text_input(key='wf_resolution').set_value('3')
+        app.text_input(key='wf_desc').set_value('signal')
+        app.text_input(key='wf_metabolites').set_value('NAA/CrPCr').run()
+        with patch('nibabel.load', side_effect=AssertionError('Filename scan must not open images')):
+            self.click(app, 'Scan folder')
+        warnings = '\n'.join(item.value for item in app.warning)
+        self.assertIn('desc=signal', warnings)
+        self.assertIn(descriptor, warnings)
+        self.assertIn('signal descriptor', warnings.lower())
+        self.assertEqual(app.text_input(key='wf_desc').value, 'signal')
+        self.assertEqual(app.text_input(key='wf_metabolites').value, 'NAA/CrPCr')
+
+        app.text_input(key='wf_desc').set_value('').run()
+        self.click(app, 'Scan folder')
+        self.assertEqual(app.text_input(key='wf_metabolites').value, 'CrPCr NAA NAA/CrPCr')
+        self.click(app, 'Load NIfTI paths')
+        signals = app.session_state['guided_workflow']['signals']
+        self.assertEqual(signals['config']['desc'], '')
+        self.assertEqual(len(signals['rows']), len(self.visits))
+        self.assertTrue(all(row['complete'] and set(row['images']) == {'CrPCr', 'NAA'}
+                            for row in signals['rows']))
+
     def test_command_page_does_not_read_or_render_jobs_or_results(self):
         with (patch.object(JobStore, 'list', side_effect=AssertionError('Command page must not list jobs')) as list_jobs,
               patch.object(JobStore, 'get', side_effect=AssertionError('Command page must not read jobs')) as get_job,
