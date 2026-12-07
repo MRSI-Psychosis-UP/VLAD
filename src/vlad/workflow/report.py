@@ -25,7 +25,7 @@ from vlad.workflow.core import local_nifti_path, validate_output_location
 from vlad.workflow.tissues import TISSUES, align_tissue_masks, report_tissue_inputs
 
 
-SIGNIFICANCE = .95  # FSL corrected-p maps contain 1-p.
+SIGNIFICANCE = .95  # FSL corrected-p maps contain 1-p; display strict p < .05.
 
 
 def _escape(value):
@@ -101,14 +101,21 @@ def _cluster_rows(mask, corrected_map, affine, connectivity=26):
 
 
 def _slice_figure(image, values, significant, reference, output, title, cmap):
-    thresholded = np.where(significant, values, 0.).astype(np.float32)
+    """Color raw statistics only inside the supplied significance mask."""
+    visible = np.asarray(significant, dtype=bool) & np.isfinite(values)
+    thresholded = np.where(visible, values, 0.).astype(np.float32)
     overlay = nib.as_closest_canonical(nib.Nifti1Image(thresholded, image.affine, image.header))
+    shown = np.asarray(values)[visible]
+    signed = bool(np.any(shown < 0))
+    limit = float(np.max(np.abs(shown))) if shown.size else 0.
+    limit = max(limit, np.finfo(np.float32).eps)
     figure = plt.figure(figsize=(15, 5.8))
     display = plotting.plot_stat_map(
         overlay, bg_img=str(reference) if reference else None,
-        threshold=SIGNIFICANCE - 1e-7, display_mode='mosaic',
+        threshold=0., display_mode='mosaic', resampling_interpolation='nearest',
         cut_coords=tuple(min(8, size) for size in overlay.shape), figure=figure,
-        cmap=cmap, vmin=SIGNIFICANCE, vmax=1., colorbar=True,
+        cmap='RdBu_r' if signed else cmap, vmin=-limit if signed else 0., vmax=limit,
+        symmetric_cbar=signed, colorbar=True, cbar_tick_format='%.2g',
         annotate=True, draw_cross=False, title=title,
     )
     display.savefig(output, dpi=140)
@@ -116,7 +123,9 @@ def _slice_figure(image, values, significant, reference, output, title, cmap):
     display.close()
 
 
-def _significant_statistics(corrected_path, image, significant):
+def _raw_statistic_map(corrected_path, image):
+    """Load the matching untransformed t/F map, checking its actual grid."""
+    corrected_path = Path(corrected_path)
     match = re.fullmatch(r'(.+)_(?:tfce|vox|clustere|clusterm)_corrp_([tf]stat\d+)\.nii(?:\.gz)?',
                          corrected_path.name)
     if not match:
@@ -130,7 +139,12 @@ def _significant_statistics(corrected_path, image, significant):
     stats = nib.load(path)
     if stats.shape != image.shape or not np.allclose(stats.affine, image.affine, atol=1e-4, rtol=0):
         raise ValueError(f'The raw {statistic}-statistic map and corrected p-value map use different grids.')
-    return stats.get_fdata(dtype=np.float32)[significant]
+    return stats.get_fdata(dtype=np.float32), statistic
+
+
+def _significant_statistics(corrected_path, image, significant):
+    values, _ = _raw_statistic_map(corrected_path, image)
+    return values[significant]
 
 
 def _tissue_histogram(statistics, significant, tissues, output, *, statistic='t'):
@@ -163,6 +177,7 @@ def _regional_figure(values, covariates, role, coding, output, title):
     name = role['Name']
     raw = pd.Series([row.get(name) for row in covariates], name=name)
     values = np.asarray(values, dtype=float)
+    regression = None
     fig, ax = plt.subplots(figsize=(7.2, 4.8))
     if role.get('Type') == 'Categorical':
         observed = raw.astype(str)
@@ -186,10 +201,37 @@ def _regional_figure(values, covariates, role, coding, output, title):
             x = (x - encoding['subtracted_mean']) / encoding['standard_deviation']
         valid = np.isfinite(x) & np.isfinite(values)
         ax.scatter(x[valid], values[valid], alpha=.72, s=30, color='#28536b')
-        if valid.sum() >= 3 and np.ptp(x[valid]) > 0:
-            slope, intercept = np.polyfit(x[valid], values[valid], 1)
-            grid = np.linspace(x[valid].min(), x[valid].max(), 100)
-            ax.plot(grid, intercept + slope * grid, color='#d1495b', linewidth=2)
+        count = int(valid.sum())
+        regression = {'method': 'Ordinary least squares with intercept', 'n': count,
+                      'r_squared': None, 'p': None, 'slope': None, 'intercept': None,
+                      'confidence_level': .95, 'p_alternative': 'two-sided'}
+        reason = ('fewer than three finite pairs' if count < 3 else
+                  'constant predictor' if np.ptp(x[valid]) == 0 else
+                  'constant outcome' if np.ptp(values[valid]) == 0 else None)
+        if reason is None:
+            from scipy import stats
+
+            observed_x, observed_y = x[valid], values[valid]
+            fit = stats.linregress(observed_x, observed_y, alternative='two-sided')
+            grid = np.linspace(observed_x.min(), observed_x.max(), 100)
+            predicted = fit.intercept + fit.slope * grid
+            residual = observed_y - (fit.intercept + fit.slope * observed_x)
+            variance = np.sum(residual ** 2) / (count - 2)
+            sxx = np.sum((observed_x - observed_x.mean()) ** 2)
+            sem = np.sqrt(variance * (1. / count + (grid - observed_x.mean()) ** 2 / sxx))
+            margin = stats.t.ppf(.975, count - 2) * sem
+            ax.plot(grid, predicted, color='#d1495b', linewidth=2, label='OLS fit')
+            ax.fill_between(grid, predicted - margin, predicted + margin,
+                            color='#d1495b', alpha=.18, label='95% CI for mean')
+            ax.legend(frameon=False, fontsize=8)
+            regression.update(status='estimated', r_squared=float(fit.rvalue ** 2),
+                              p=float(fit.pvalue), slope=float(fit.slope), intercept=float(fit.intercept))
+            annotation = f'R² = {fit.rvalue ** 2:.3f}\np = {fit.pvalue:.3g} (two-sided)\nn = {count}'
+        else:
+            regression.update(status='unavailable', reason=reason)
+            annotation = f'R² and p unavailable\n{reason}\nn = {count}'
+        ax.text(.03, .97, annotation, transform=ax.transAxes, va='top', fontsize=9,
+                bbox={'facecolor': 'white', 'edgecolor': 'none', 'alpha': .85})
         ax.set_xlabel(f'{name} (z-score)' if encoding.get('transform') == 'z-score' else name)
     ax.set_ylabel('Mean signal in significant voxels')
     ax.set_title(title + '\nDescriptive post-selection summary', fontsize=10)
@@ -197,6 +239,7 @@ def _regional_figure(values, covariates, role, coding, output, title):
     fig.tight_layout()
     fig.savefig(output, format='svg', bbox_inches='tight', metadata={'Date': None})
     plt.close(fig)
+    return regression
 
 
 def _tested_role(plan):
@@ -207,8 +250,58 @@ def _tested_role(plan):
     return roles[0]
 
 
+def _report_tabs(panels):
+    """Offline accessible tabs, with readable no-script and print fallbacks."""
+    buttons, contents = [], []
+    for number, (label, content) in enumerate(panels):
+        tab_id, panel_id = f'report-tab-{number}', f'report-panel-{number}'
+        buttons.append(f'<button type="button" role="tab" id="{tab_id}" aria-controls="{panel_id}" '
+                       f'aria-selected="{"true" if number == 0 else "false"}" '
+                       f'tabindex="{0 if number == 0 else -1}">{_escape(label)}</button>')
+        contents.append(f'<div class="report-panel" role="tabpanel" id="{panel_id}" '
+                        f'aria-labelledby="{tab_id}" tabindex="0">{content}</div>')
+    navigation = ('<nav class="report-tabs" aria-label="Report navigation"><div role="tablist" '
+                  'aria-label="Report sections" aria-orientation="horizontal">' + ''.join(buttons) + '</div></nav>')
+    script = '''<script>
+(() => {
+  const navigation = document.querySelector('.report-tabs');
+  if (!navigation) return;
+  const tabs = Array.from(navigation.querySelectorAll('[role="tab"]'));
+  function activate(selected, focus) {
+    tabs.forEach(tab => {
+      const active = tab === selected;
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      document.getElementById(tab.getAttribute('aria-controls')).hidden = !active;
+    });
+    if (focus) {
+      selected.focus();
+      selected.scrollIntoView({block: 'nearest', inline: 'nearest'});
+    }
+  }
+  tabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => activate(tab, false));
+    tab.addEventListener('keydown', event => {
+      let target;
+      if (event.key === 'ArrowRight') target = (index + 1) % tabs.length;
+      else if (event.key === 'ArrowLeft') target = (index - 1 + tabs.length) % tabs.length;
+      else if (event.key === 'Home') target = 0;
+      else if (event.key === 'End') target = tabs.length - 1;
+      else return;
+      event.preventDefault();
+      activate(tabs[target], true);
+    });
+  });
+  if (tabs.length) activate(tabs[0], false);
+  document.documentElement.classList.add('report-js');
+})();
+</script>'''
+    return (navigation + '<noscript><p class="meta">JavaScript is disabled; all report sections are shown below.</p></noscript>'
+            + ''.join(contents) + script)
+
+
 def generate_guided_report(plan, output, summary=None):
-    """Generate report.html plus reproducible visual-report assets."""
+    """Generate a tabbed report and reproducible assets without rerunning inference."""
     output = Path(output)
     validate_output_location(plan, output)
     raw_before_stack_metadata = False
@@ -234,75 +327,103 @@ def generate_guided_report(plan, output, summary=None):
     subjects = plan['model'].get('subjects', [])
     if len(covariates) != len(subjects):
         raise ValueError('Report covariates and subject rows are not aligned.')
-    sections = []
+    result_panels, result_details = [], []
     significant_maps = 0
-    generated_files = []
-    overview = []
+    generated_files, overview = [], []
     dwi = plan['data'].get('modality') == 'DWI'
     map_column = 'DWI series' if dwi else 'Metabolite'
     for row_number, result in enumerate(summary, 1):
         stat_path = Path(result['map'])
-        if not stat_path.is_file():
-            overview.append({**result, 'report status': 'map missing'})
-            continue
         metabolite = result['metabolite']
         analyte_id = result.get('analyte', metabolite)
         contrast = result['contrast']
+        kind = 'tfce' if 'tfce' in stat_path.name else ('voxelwise' if 'vox' in stat_path.name else 'corrected')
+        tab_label = f'{metabolite} · {contrast} · {kind.upper()}'
+        heading = f'<h2>{_escape(metabolite)} · {_escape(contrast)}</h2>'
+        if not stat_path.is_file():
+            overview.append({map_column: metabolite, 'Contrast': contrast, 'Corrected map': stat_path.name,
+                             'Significant voxels': '—', 'Tested mask voxels': '—', 'Coverage (%)': '—',
+                             'Report status': 'corrected map missing'})
+            result_panels.append((tab_label, '<section>' + heading + '<p>Corrected map unavailable: '
+                                  + _escape(stat_path) + '</p></section>'))
+            continue
         image = nib.load(stat_path)
-        corrected_map = image.get_fdata(dtype=np.float32)
-        population_path = output / analyte_id / 'population_mask.nii.gz'
-        population_image = nib.load(population_path)
-        population = population_image.get_fdata().astype(bool)
-        if (corrected_map.shape != population.shape or
+        corrected_map = image.get_fdata()
+        population_image = nib.load(output / analyte_id / 'population_mask.nii.gz')
+        population_values = population_image.get_fdata()
+        if (len(image.shape) != 3 or corrected_map.shape != population_values.shape or
                 not np.allclose(image.affine, population_image.affine, atol=1e-4, rtol=0)):
             raise ValueError(f'{metabolite}: corrected map and population mask grids differ.')
-        significant = np.isfinite(corrected_map) & population & (corrected_map >= SIGNIFICANCE)
+        if (not np.isfinite(population_values).all() or not np.isin(population_values, (0, 1)).all()
+                or not population_values.any()):
+            raise ValueError(f'{metabolite}: tested population mask must be nonempty, finite and binary.')
+        population = population_values > 0
+        tested_voxels = int(population.sum())
+        significant = np.isfinite(corrected_map) & population & (corrected_map > SIGNIFICANCE)
         voxel_count = int(significant.sum())
-        overview.append({map_column: metabolite, 'Contrast': contrast,
-                         'Corrected map': stat_path.name, 'Significant voxels': voxel_count})
+        coverage = 100. * voxel_count / tested_voxels
+        overview_row = {map_column: metabolite, 'Contrast': contrast, 'Corrected map': stat_path.name,
+                        'Significant voxels': voxel_count, 'Tested mask voxels': tested_voxels, 'Coverage (%)': coverage}
+        overview.append(overview_row)
+        details = dict(analyte=analyte_id, metabolite=metabolite, contrast=contrast, map=str(stat_path),
+                       tested_mask_voxels=tested_voxels, voxels_p_lt_0_05=voxel_count,
+                       coverage_percent=coverage)
+        result_details.append(details)
+        counts_note = (f'<p class="meta">{_escape(kind)} corrected map · {voxel_count:,} significant voxels '
+                       f'of {tested_voxels:,} tested mask voxels · {coverage:.2f}% coverage. '
+                       'Threshold: corrected p &lt; 0.05.</p>')
         if not voxel_count:
+            result_panels.append((tab_label, '<section>' + heading + counts_note +
+                                  '<h3>No significant clusters</h3><p>No tested voxel passed corrected p &lt; 0.05.</p></section>'))
             continue
         significant_maps += 1
-        kind = 'tfce' if 'tfce' in stat_path.name else ('voxelwise' if 'vox' in stat_path.name else 'corrected')
         match = re.search(r'_corrp_([tf]stat\d+)\.nii', stat_path.name)
         statistic_id = match[1] if match else f'tstat{row_number}'
         statistic = 'F' if statistic_id.startswith('f') else 't'
         prefix = f'{row_number:03d}_{_safe(analyte_id if dwi else metabolite)}_{kind}_{statistic_id}'
+        raw_statistics, raw_error = None, None
+        try:
+            raw_statistics, statistic = _raw_statistic_map(stat_path, image)
+        except (OSError, ValueError, nib.filebasedimages.ImageFileError) as exc:
+            raw_error = str(exc)
         tissue_panel = '' if dwi else '<p class="meta">GM/WM tissue maps are unavailable for this space.</p>'
         if tissue_paths:
-            try:
-                statistics = _significant_statistics(stat_path, image, significant)
-            except (OSError, ValueError, nib.filebasedimages.ImageFileError) as exc:
-                tissue_panel = f'<p class="meta">GM/WM histogram unavailable. {_escape(exc)}</p>'
+            if raw_error:
+                tissue_panel = f'<p class="meta">GM/WM histogram unavailable. {_escape(raw_error)}</p>'
             else:
                 grid = (image.shape, image.affine.tobytes())
                 if grid not in tissue_grids:
                     tissue_grids[grid] = align_tissue_masks(tissue_paths, image, probabilities=probabilities)
                 histogram_path = assets / f'{prefix}_tissue-histogram.svg'
                 counts, unclassified, nonfinite = _tissue_histogram(
-                    statistics, significant, tissue_grids[grid], histogram_path, statistic=statistic)
+                    raw_statistics[significant], significant, tissue_grids[grid], histogram_path, statistic=statistic)
                 if any(counts.values()):
                     generated_files.append(histogram_path.name)
-                    histogram = _embedded(histogram_path, 'image/svg+xml')
                     limits = f'Outside both masks: {unclassified:,}'
                     if nonfinite:
                         limits += f' · Nonfinite {statistic}-statistics: {nonfinite:,}'
-                    tissue_panel = (
-                        f'<figure class="plot"><h3>GM/WM {statistic}-statistics in significant voxels</h3>'
-                        f'{histogram}<figcaption class="meta">GM: {counts["gm"]:,} voxels · '
-                        f'WM: {counts["wm"]:,} voxels · {limits}.</figcaption></figure>'
-                    )
+                    tissue_panel = (f'<figure class="plot"><h3>GM/WM {statistic}-statistics in significant voxels</h3>'
+                                    f'{_embedded(histogram_path, "image/svg+xml")}<figcaption class="meta">'
+                                    f'GM: {counts["gm"]:,} voxels · WM: {counts["wm"]:,} voxels · {limits}.</figcaption></figure>')
                 else:
                     tissue_panel = f'<p class="meta">No significant voxels have both an assigned tissue and a finite {statistic}-statistic.</p>'
         connectivity = plan.get('randomise', {}).get('tfce_c', 26)
         clusters, _ = _cluster_rows(significant, corrected_map, image.affine, connectivity)
         mask_path = assets / f'{prefix}_significant-mask.nii.gz'
-        header = image.header.copy(); header.set_data_dtype(np.uint8)
+        header = image.header.copy()
+        header.set_data_dtype(np.uint8)
         nib.save(nib.Nifti1Image(significant.astype(np.uint8), image.affine, header), mask_path)
-        slice_path = assets / f'{prefix}_slices.png'
-        _slice_figure(image, corrected_map, significant, tfce_template if kind == 'tfce' else reference, slice_path,
-                      f'{metabolite} · {contrast} · {kind} corrected p ≤ 0.05',
-                      'autumn' if row_number % 2 else 'winter')
+        if raw_error:
+            slice_panel = f'<p class="warning">Statistic slices unavailable. {_escape(raw_error)}</p>'
+            details['slice_status'] = raw_error
+        else:
+            slice_path = assets / f'{prefix}_slices.png'
+            _slice_figure(image, raw_statistics, significant, tfce_template if kind == 'tfce' else reference,
+                          slice_path, f'{metabolite} · {contrast} · raw {statistic}-statistic; {kind} corrected p < 0.05',
+                          'Reds' if statistic == 't' else 'viridis')
+            generated_files.extend([slice_path.name, slice_path.with_suffix('.svg').name])
+            slice_panel = (_embedded(slice_path, 'image/png') +
+                           f'<p class="meta">Colors show raw {statistic}-statistics only at voxels passing corrected p &lt; 0.05.</p>')
         stack_name = result.get('signal_stack', 'signals.nii.gz')
         if raw_before_stack_metadata and 'signal_stack' not in result and views.get(analyte_id, 'raw') == 'raw':
             stack_name = 'signals_raw.nii.gz'
@@ -316,61 +437,89 @@ def generate_guided_report(plan, output, summary=None):
         regional = [np.nanmean(np.asarray(signals_image.dataobj[..., index], dtype=np.float32)[significant])
                     for index in range(len(subjects))]
         extracted = pd.DataFrame({'subject_session': subjects,
-                                  role['Name']: [item.get(role['Name']) for item in covariates],
-                                  'mean_signal': regional})
+                                  role['Name']: [item.get(role['Name']) for item in covariates], 'mean_signal': regional})
         values_path = assets / f'{prefix}_values.tsv'
         extracted.to_csv(values_path, sep='\t', index=False)
         plot_path = assets / f'{prefix}_boxplot.svg'
-        _regional_figure(regional, covariates, role, plan['model'].get('coding', {}),
-                         plot_path, f'{metabolite} · {contrast}')
-        generated_files.extend([mask_path.name, slice_path.name, values_path.name, plot_path.name])
-        sections.append(
-            f'<section><h2>{_escape(metabolite)} · {_escape(contrast)}</h2>'
-            f'<p class="meta">{_escape(kind)} corrected map · {voxel_count} significant voxels · '
-            f'{len(clusters)} connected cluster(s). Threshold: corrected p ≤ 0.05.</p>'
-            f'{_embedded(slice_path, "image/png")}'
-            f'{tissue_panel}'
+        regression = _regional_figure(regional, covariates, role, plan['model'].get('coding', {}),
+                                      plot_path, f'{metabolite} · {contrast}')
+        if regression is not None:
+            details['descriptive_regression'] = regression
+            regression_path = assets / f'{prefix}_regression.json'
+            regression_path.write_text(json.dumps(regression, indent=2, allow_nan=False) + '\n')
+            generated_files.append(regression_path.name)
+        generated_files.extend([mask_path.name, values_path.name, plot_path.name])
+        result_panels.append((tab_label,
+            '<section>' + heading + counts_note + slice_panel + tissue_panel +
             f'<figure class="plot">{_embedded(plot_path, "image/svg+xml")}'
             '<figcaption class="meta">Each point is one included subject/session, averaged across the significant '
-            'voxels for this result.</figcaption></figure>'
+            'voxels for this result. Numeric plots show descriptive OLS R², a two-sided slope p-value, '
+            'and a shaded 95% confidence interval for the fitted mean.</figcaption></figure>'
             '<p class="warning"><strong>Descriptive only:</strong> the regional values use voxels selected by this same '
-            'Randomise result. Do not interpret the boxplot/regression as an independent confirmatory test.</p>'
+            'Randomise result. The regression p-value is an unadjusted descriptive association, '
+            'not an independent confirmatory test or the confound-adjusted Randomise p-value.</p>'
             '<h3>Significant clusters</h3>' + _table(clusters) +
-            f'<p class="meta">Assets: {_escape(mask_path.name)}, {_escape(values_path.name)}</p></section>'
-        )
-    contrasts = []
-    for label, weights in zip(plan['model'].get('contrast_labels', []), plan['model'].get('contrasts', [])):
-        contrasts.append({'Contrast': label, **dict(zip(plan['model'].get('columns', []), weights))})
+            f'<p class="meta">Assets: {_escape(mask_path.name)}, {_escape(values_path.name)}</p></section>'))
+    contrasts = [{'Contrast': label, **dict(zip(plan['model'].get('columns', []), weights))}
+                 for label, weights in zip(plan['model'].get('contrast_labels', []), plan['model'].get('contrasts', []))]
     standardized = [{'Variable': name, 'Mean': f'{encoding["subtracted_mean"]:.6g}',
                      'Standard deviation': f'{encoding["standard_deviation"]:.6g}'}
-                    for name, encoding in plan['model'].get('coding', {}).items()
-                    if encoding.get('transform') == 'z-score']
+                    for name, encoding in plan['model'].get('coding', {}).items() if encoding.get('transform') == 'z-score']
     encoding_note = '<h3>Z-scored variables</h3>' + _table(standardized) if standardized else ''
     gauge = plan.get('randomise', {}).get('gauge_correction', False) or 'gauge' in views.values()
     map_kind = 'DWI scalar maps' if dwi else 'metabolites'
-    gauge_note = '' if dwi else f' · gauge correction {"enabled" if gauge else "disabled"}'
+    gauge_note = '' if dwi else f' · additional VLAD gauge correction {"enabled" if gauge else "disabled"}'
     template_heading = 'TFCE slice template' if selected_template else 'Slice template'
     template_note = str(tfce_template) if tfce_template else 'Nilearn default anatomy'
-    empty = ('' if significant_maps else
-             '<section><h2>No significant clusters</h2><p>No corrected map contained voxels '
-             'with corrected p ≤ 0.05.</p></section>')
+    empty = ('' if significant_maps else '<p>No significant clusters were found in the available corrected maps.</p>')
+    formatted_overview = [{**row, 'Coverage (%)': f'{row["Coverage (%)"]:.2f}'
+                          if isinstance(row['Coverage (%)'], (int, float)) else row['Coverage (%)']} for row in overview]
+    overview_panel = ('<section><h2>Corrected-map overview</h2>'
+                      '<p class="meta">Coverage (%) = significant voxels / tested population-mask voxels × 100. '
+                      'Counts use corrected p &lt; 0.05 within each tested mask.</p>' + _table(formatted_overview) + empty + '</section>')
+    model_panel = (f'<section><h2>Model and contrasts</h2><p>{len(subjects)} observations · '
+                   f'{len(plan["model"]["columns"])} model columns · '
+                   f'{len(subjects) - len(plan["model"]["columns"])} residual degrees of freedom.</p>'
+                   f'<p>Design columns: {_escape(", ".join(plan["model"]["columns"]))}</p>{_table(contrasts)}{encoding_note}</section>')
+    interpretation_panel = ('<section><h2>Interpretation</h2><p>FSL corrected maps store 1-p. '
+                            'Displayed significant voxels satisfy 1-p &gt; 0.95, or corrected p &lt; 0.05. '
+                            'No additional correction across metabolites or contrasts is applied.</p>'
+                            '<p>Slice colors show raw t- or F-statistics within that significance mask, not p-values '
+                            'or TFCE-transformed statistics. Extracted regional plots are post-selection descriptive summaries. '
+                            'Their shaded bands are 95% pointwise confidence intervals for the fitted mean, not prediction intervals.</p>'
+                            '<p>The header describes the additional gauge step performed by this workflow; input maps may '
+                            'already have been gauge-corrected during preprocessing.</p></section>')
+    panels = [('Overview', overview_panel), *result_panels,
+              ('Model and contrasts', model_panel), ('Interpretation', interpretation_panel)]
     document = f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>VLAD visual report</title>
-<style>:root{{font-family:system-ui,sans-serif;color:#183448;background:#edf3f6;line-height:1.45}}body{{max-width:1300px;margin:2rem auto;padding:0 1rem}}header,section{{background:white;padding:1.4rem 1.8rem;margin:1rem 0;border-radius:9px}}h1{{font-size:1.8rem}}h2{{color:#087f8c}}.meta{{color:#526b78;font-size:.9rem}}.plot{{max-width:720px;margin:1rem auto}}img{{width:100%;height:auto}}.table-scroll{{overflow:auto}}table{{border-collapse:collapse;width:100%;font-size:.85rem}}th,td{{padding:.5rem;border-bottom:1px solid #d7e2e8;text-align:left}}th{{background:#eef5f7}}.warning{{background:#fff4d6;padding:.8rem;border-left:4px solid #d99b22}}</style></head>
-<body><header><h1>VLAD Randomise visual report</h1><p>{_escape(output)}</p>
+<style>
+:root{{font-family:system-ui,sans-serif;color:#183448;background:#edf3f6;line-height:1.45}}
+body{{max-width:1300px;margin:2rem auto;padding:0 1rem}}header,section{{background:white;padding:1.4rem 1.8rem;margin:1rem 0;border-radius:9px}}
+header p{{overflow-wrap:anywhere}}h1{{font-size:1.8rem}}h2{{color:#087f8c}}.meta{{color:#526b78;font-size:.9rem}}
+.plot{{max-width:720px;margin:1rem auto}}img{{width:100%;height:auto}}.table-scroll{{overflow:auto}}
+table{{border-collapse:collapse;width:100%;font-size:.85rem}}th,td{{padding:.5rem;border-bottom:1px solid #d7e2e8;text-align:left}}
+th{{background:#eef5f7}}.warning{{background:#fff4d6;padding:.8rem;border-left:4px solid #d99b22}}
+.report-tabs{{display:none;position:sticky;top:0;z-index:10;background:#edf3f6;padding:.5rem 0}}
+.report-js .report-tabs{{display:block}}[role="tablist"]{{display:flex;gap:.4rem;overflow-x:auto;padding:.2rem}}
+[role="tab"]{{flex:0 0 auto;max-width:22rem;padding:.7rem .9rem;border:1px solid #b8ccd4;border-radius:6px;background:white;color:#183448;font:inherit;font-size:.85rem;cursor:pointer}}
+[role="tab"][aria-selected="true"]{{background:#087f8c;border-color:#087f8c;color:white}}
+[role="tab"]:focus-visible,.report-panel:focus-visible{{outline:3px solid #d99b22;outline-offset:3px}}
+.report-panel[hidden]{{display:none}}
+@media print{{body{{max-width:none;margin:0;background:white}}.report-tabs,noscript{{display:none!important}}
+.report-panel[hidden]{{display:block!important}}section{{padding:.6rem 0;border-radius:0}}figure,img{{break-inside:avoid}}}}
+</style></head><body><header><h1>VLAD Randomise visual report</h1><p>{_escape(output)}</p>
 <p>{len(subjects)} observations · {len(plan['data']['metabolites'])} {map_kind} · {len(plan['model']['contrasts'])} contrasts{gauge_note}.</p>
-<p class="meta">{template_heading}: {_escape(template_note)}</p></header>
-<section><h2>Model and contrasts</h2><p>Design columns: {_escape(', '.join(plan['model']['columns']))}</p>{_table(contrasts)}{encoding_note}</section>
-<section><h2>Corrected-map overview</h2>{_table(overview)}</section>{empty}{''.join(sections)}
-<section><h2>Interpretation</h2><p>FSL corrected maps store 1-p; values ≥ 0.95 are corrected p ≤ 0.05 within each map. No additional correction across metabolites or contrasts is applied.</p><p>Cluster slices show corrected significance. Extracted regional plots are post-selection descriptive summaries.</p></section>
-</body></html>'''
+<p class="meta">{template_heading}: {_escape(template_note)}</p></header>{_report_tabs(panels)}</body></html>'''
     (output / 'report.html').write_text(document, encoding='utf-8')
-    manifest = {'report': str(output / 'report.html'), 'assets': str(assets),
-                'significant_maps': significant_maps,
-                'generated_files': generated_files,
-                'reference': str(reference) if reference else None,
+    pd.DataFrame(overview).to_csv(assets / 'overview.tsv', sep='\t', index=False)
+    generated_files.append('overview.tsv')
+    manifest = {'report': str(output / 'report.html'), 'assets': str(assets), 'significant_maps': significant_maps,
+                'generated_files': generated_files, 'reference': str(reference) if reference else None,
                 'tfce_slice_template': str(tfce_template) if selected_template else None,
-                'tissue_masks': tissue_paths,
-                'tissue_source': ('TemplateFlow' if probabilities else 'custom') if tissue_paths else None}
-    (assets / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+                'tissue_masks': tissue_paths, 'tissue_source': ('TemplateFlow' if probabilities else 'custom') if tissue_paths else None,
+                'significance': {'corrected_p_operator': '<', 'corrected_p': .05, 'fsl_one_minus_p_operator': '>', 'fsl_one_minus_p': SIGNIFICANCE},
+                'slice_colors': 'raw t/F statistics inside the corrected significance mask',
+                'tabs': [label for label, _ in panels], 'results': result_details}
+    (assets / 'manifest.json').write_text(json.dumps(manifest, indent=2, allow_nan=False) + '\n')
     return manifest

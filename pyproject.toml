@@ -36,6 +36,7 @@ packages = ["src/vlad"]
 [tool.hatch.build.targets.wheel.force-include]
 "workflows" = "vlad/resources/workflows"
 "Masks" = "vlad/resources/Masks"
+"src/vlad/gui/report_control" = "vlad/gui/report_control"
 
 [tool.hatch.build.targets.sdist]
 include = [

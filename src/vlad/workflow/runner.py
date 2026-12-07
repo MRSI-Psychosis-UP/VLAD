@@ -291,16 +291,27 @@ def _analyse_metabolite(plan, metabolite, executable, environment):
                 if not path.is_file():
                     raise ValueError(f'{analyte["label"]}: threaded randomise did not produce '
                                      f'the expected result {path.name}. Check the analysis log.')
-    population = nib.load(directory / 'population_mask.nii.gz').get_fdata()
+    population_image = _load(directory / 'population_mask.nii.gz')
+    population = population_image.get_fdata()
+    if not np.isfinite(population).all() or not np.isin(population, (0, 1)).all() or not population.any():
+        raise ValueError(f'{analyte["label"]}: tested population mask must be nonempty, finite and binary.')
+    tested = population > 0
+    tested_voxels = int(tested.sum())
     summary = []
     for number, label in enumerate(labels, 1):
         for pmap in sorted(directory.glob(f'randomise_*corrp_{statistic}{number}.nii.gz')):
             if '_SEED' in pmap.name:
                 continue
-            values = nib.load(pmap).get_fdata()
+            values = _load(pmap, population_image).get_fdata()
+            finite_tested = np.isfinite(values) & tested
+            significant_voxels = int(np.count_nonzero(finite_tested & (values > .95)))
             summary.append({'metabolite': analyte['label'], 'analyte': metabolite,
                             'contrast': label, 'map': str(pmap), 'signal_stack': _analysis_stack_name(plan, metabolite),
-                            'voxels_p_le_0.05': int(np.count_nonzero((values >= .95) & (population > 0)))})
+                            'tested_mask_voxels': tested_voxels,
+                            'voxels_p_lt_0.05': significant_voxels,
+                            'coverage_percent_p_lt_0.05': 100. * significant_voxels / tested_voxels,
+                            # Retain the inclusive field for older consumers; new coverage uses strict p < .05.
+                            'voxels_p_le_0.05': int(np.count_nonzero(finite_tested & (values >= .95)))})
     if threaded:
         total = completed or plan['randomise']['permutations'] * len(labels)
         _emit_progress(analyte['label'], 'Complete', total, total,
@@ -738,7 +749,7 @@ def execute(plan, *, prepare_only=False):
                 'output_dir': str(output), 'model_columns': model['columns'], 'contrast_labels': result_labels,
                 'gauge_correction': {'enabled': gauge_enabled,
                                      'term': str(output / 'gauge_term.nii.gz') if gauge_enabled else None},
-                'note': gauge_note + ' FSL corrected maps contain 1-p; values >= 0.95 represent corrected p <= 0.05 within each map. Correction across metabolites or contrasts is not applied.'}, indent=2))
+                'note': gauge_note + ' FSL corrected maps contain 1-p; report coverage uses values > 0.95 for strict corrected p < 0.05 within each tested population mask. Correction across metabolites or contrasts is not applied.'}, indent=2))
     from vlad.workflow.report import generate_guided_report
     report = generate_guided_report(plan, output, summary)
     _emit('Visual HTML report: ' + report['report'])

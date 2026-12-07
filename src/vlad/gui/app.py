@@ -844,7 +844,11 @@ def main() -> None:
             st.error(error)
     if st.session_state.get("interface_mode") == "Guided MRSI workflow":
         st.session_state["interface_mode"] = "Guided workflow"
-    interface = st.sidebar.selectbox("Interface", ["Guided workflow", "Existing studies"], key="interface_mode")
+    interface = st.sidebar.selectbox("Interface", ["Guided workflow", "Existing studies", "Regenerate report"], key="interface_mode")
+    if interface == "Regenerate report":
+        from vlad.gui.report_regeneration import render_report_regeneration
+        render_report_regeneration()
+        return
     if interface == "Guided workflow":
         from vlad.gui.wizard import render
         render(bids_dir=st.session_state.get("global_bids_dir", ""))

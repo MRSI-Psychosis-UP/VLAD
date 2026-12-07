@@ -45,6 +45,7 @@ def design_figure(frame: pd.DataFrame, correlation: bool = False) -> str:
 def randomise_figure(data, region, statistics: dict) -> str:
     frame = data.combined
     fig, ax = plt.subplots(figsize=(7.5, 5))
+    r_squared = None
     if data.group_column:
         groups = [pd.to_numeric(frame.loc[frame[data.group_column] == level, region.column], errors="coerce").dropna().to_numpy() for level in data.group_levels]
         for index, values in enumerate(groups):
@@ -65,6 +66,8 @@ def randomise_figure(data, region, statistics: dict) -> str:
             from scipy import stats
 
             fit = stats.linregress(x[valid], y[valid])
+            if np.ptp(y[valid]) > 0 and np.isfinite(fit.rvalue):
+                r_squared = float(fit.rvalue ** 2)
             grid = np.linspace(x[valid].min(), x[valid].max(), 100)
             predicted = fit.intercept + fit.slope * grid
             residual = y[valid] - fit.intercept - fit.slope * x[valid]
@@ -77,6 +80,8 @@ def randomise_figure(data, region, statistics: dict) -> str:
     ax.set_ylabel(region.metabolite)
     p = statistics.get("p")
     annotation = f"{statistics.get('method', '')}" + (f"; p={p:.4g}" if p is not None else "")
+    if not data.group_column:
+        annotation += f"; R²={r_squared:.4g}" if r_squared is not None else "; R² unavailable"
     ax.set_title(region.label + "\n" + annotation, fontsize=10)
     ax.spines[["top", "right"]].set_visible(False)
     return _svg(fig)

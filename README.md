@@ -199,7 +199,12 @@ and descriptive subject-level plots for significant corrected maps. With
 matching GM and WM maps, a histogram below the slices shows the raw
 t- or F-statistic at each voxel that passes the corrected p-value threshold. The
 subject-level plot summarizes each included subject/session's mean signal
-across those significant voxels.
+across those significant voxels. The overview reports significant-voxel coverage
+as a percentage of the tested population mask. Results are organized into tabs
+for the overview, each test, model details and interpretation. Slice colors show
+raw t/F statistics only where corrected p < 0.05. Numeric regression plots include
+R², a two-sided descriptive p-value and a shaded 95% confidence band for the
+fitted mean.
 
 To prepare matrices, 4D stacks and masks without running Randomise:
 
@@ -213,6 +218,10 @@ permutations:
 ```bash
 ./vlad workflow --plan /study/runs/MyRun/plan.json --report-only
 ```
+
+In the browser, choose **Interface → Regenerate report**, select the run folder,
+and click **Regenerate report**. The updated report opens in a new tab; previous
+report files are retained in `.report-history/`.
 
 To add tissue histograms to an existing report, pass both
 `--gm-mask /path/to/gm.nii.gz` and `--wm-mask /path/to/wm.nii.gz` with

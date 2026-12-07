@@ -1,0 +1,39 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+body{font:14px system-ui,sans-serif;margin:0;color:#183448}button,a{display:inline-block;padding:10px 16px;border-radius:5px;border:0;background:#087f8c;color:white;font:inherit;text-decoration:none;cursor:pointer}button:disabled{opacity:.5;cursor:default}p{font-size:13px}[hidden]{display:none!important}
+</style></head><body>
+<button id="regenerate" disabled>Regenerate report</button>
+<a id="open" target="_blank" rel="noopener" hidden>Open report in new tab</a><p id="status" role="status"></p>
+<script>
+const button=document.getElementById('regenerate'), link=document.getElementById('open'), status=document.getElementById('status');
+let reportWindow=null, pending=null, completed=null, blobUrl=null, folder=null;
+function send(type, data={}) { window.parent.postMessage({isStreamlitMessage:true,type,...data},'*'); }
+button.addEventListener('click',()=>{
+  // Open synchronously during the click so the browser permits the new tab.
+  reportWindow=window.open('about:blank','_blank');
+  if(reportWindow){reportWindow.document.title='Generating VLAD report'; reportWindow.document.body.textContent='Generating report…';}
+  pending=String(Date.now())+'-'+Math.random().toString(36).slice(2);
+  button.disabled=true; status.textContent='Generating report…';
+  send('streamlit:setComponentValue',{value:{request_id:pending,folder},dataType:'json'});
+});
+window.addEventListener('message',event=>{
+  if(event.source!==window.parent || !event.data || event.data.type!=='streamlit:render')return;
+  const args=event.data.args;
+  if(folder!==args.folder){folder=args.folder;pending=null;}
+  button.disabled=args.disabled || (pending && args.request_id!==pending);
+  if(args.error && args.request_id===pending){
+    status.textContent=args.error; if(reportWindow&&!reportWindow.closed)reportWindow.close(); pending=null;
+  }
+  if(args.report_html && args.request_id!==completed){
+    if(blobUrl)URL.revokeObjectURL(blobUrl);
+    blobUrl=URL.createObjectURL(new Blob([args.report_html],{type:'text/html'}));
+    link.href=blobUrl;link.hidden=false;
+    if(reportWindow&&!reportWindow.closed && args.request_id===pending){
+      reportWindow.document.open();reportWindow.document.write(args.report_html);reportWindow.document.close();
+      status.textContent='Report opened in the new tab.';
+    }else status.textContent='Report ready. Open it using the link.';
+    completed=args.request_id;pending=null;button.disabled=args.disabled;
+  }
+  send('streamlit:setFrameHeight',{height:90});
+});
+send('streamlit:componentReady',{apiVersion:1});send('streamlit:setFrameHeight',{height:90});
+</script></body></html>

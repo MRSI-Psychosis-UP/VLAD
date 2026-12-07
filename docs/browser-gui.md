@@ -206,12 +206,30 @@ run without repeating permutations. Pass `--reference-anatomy /path/to/T1w.nii.g
 with `--report-only` to use an anatomical template for the regenerated slices.
 Add `--gm-mask /path/to/gm.nii.gz` and
 `--wm-mask /path/to/wm.nii.gz` together to supply tissue masks for that report.
-Each corrected map with significant voxels gets up to eight slices in each
-anatomical plane. Beneath the slices, the GM/WM histogram shows the raw
-t- or F-statistics for voxels with corrected p ≤ 0.05 in that result. The two
+In the browser, choose **Interface → Regenerate report**, select the completed
+run folder (containing `plan.json`, `results.json`, and the statistical maps),
+then click **Regenerate report**. The previous HTML/assets are backed up under
+`.report-history/`. A new browser tab opens during the click and displays the
+updated report when generation finishes. If popups are blocked, use **Open
+report in new tab**. No cohort registration or permutation rerun is needed.
+The report opens on an overview tab and provides a separate tab for each
+map/contrast/correction test, including tests without significant voxels.
+Model/contrast details and interpretation have their own tabs. Navigation works
+offline, supports arrow keys/Home/End, and prints all panels.
+The overview includes the actual number of tested population-mask voxels and
+`Coverage (%) = 100 × significant voxels / tested mask voxels`. Counts and
+plots use strict corrected p < 0.05 (`1-p > 0.95`). The full-precision overview
+is also exported as `report_assets/overview.tsv`.
+Each significant result gets up to eight slices in each anatomical plane.
+Slice colors show the matching **raw t- or F-statistic**, masked by corrected
+significance; neither p-values nor TFCE-transformed values determine the color.
+Beneath the slices, the GM/WM histogram shows those raw statistics. The two
 tissues share bins, with heights shown as percentages within each tissue.
 The subject-level plot shows one point per included subject/session, averaged
-across the same significant voxels.
+across the same significant voxels. Numeric regressions display R², the
+two-sided OLS slope p-value, and a shaded 95% pointwise confidence interval for
+the fitted mean. They are descriptive post-selection associations, not a second
+confirmatory test or the adjusted voxelwise Randomise result.
 Each run writes a new `runs/<name>` folder and refuses to replace an existing
 one. Its plan records model columns, contrasts, selected-row order, exclusion
 audit, quality units/criteria, original paths and input size/mtime fingerprints.
