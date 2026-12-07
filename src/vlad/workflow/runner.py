@@ -419,7 +419,9 @@ def validate_plan(plan):
         if reference := plan.get(field):
             source_paths.add(str(validate_reference_anatomy(local_nifti_path(reference))))
     if mask['mode'] == 'precomputed':
-        validate_population_paths(mask['precomputed'], metabolites, plan['data']['space'], plan['data'].get('resolution', ''))
+        references = {item['id']: rows[0]['images'][item['components'][0]] for item in analytes}
+        validate_population_paths(mask['precomputed'], metabolites, plan['data']['space'],
+                                  plan['data'].get('resolution', ''), references=references)
         source_paths.update(str(local_nifti_path(mask['precomputed'][met])) for met in metabolites)
     elif mask['mode'] == 'white_matter':
         wm = mask.get('white_matter', {})

@@ -24,7 +24,7 @@ from vlad.workflow.core import (build_model, discover_dwi_series, discover_metab
                                 validate_mask_path, validate_output_location, validate_population_paths)
 from vlad.workflow.parallel import available_cpu_threads, parallel_settings
 from vlad.workflow.runner import validate_plan
-from vlad.workflow.tissues import TISSUES, load_mask_image, load_white_matter_image, report_tissue_inputs, tissue_mask_paths
+from vlad.workflow.tissues import TISSUES, load_white_matter_image, report_tissue_inputs, tissue_mask_paths
 
 STEPS = ['1. Data', '2. Population mask', '3. Model', '4. Contrasts', '5. Randomise settings', '6. Command']
 NIFTI_EXTENSIONS = ('.nii', '.nii.gz', '.NII', '.NII.GZ')
@@ -549,6 +549,7 @@ def mask_page(state):
     mask = {'mode': modes[choice], 'modality': 'DWI' if dwi else 'MRSI',
             'coverage': 100. if dwi else (previous.get('coverage', 68.) if previous.get('modality') != 'DWI' else 68.)}
     if mask['mode'] == 'precomputed':
+        st.caption('Masks must match the signal image shape and affine. Filename space-, res- and met- labels do not determine compatibility.')
         mapping = {}
         for analyte in signals['analytes']:
             mapping[analyte['id']] = path_input(
@@ -558,12 +559,17 @@ def mask_page(state):
         state['mask'] = mask
         if st.button('Load masks', type='primary'):
             state.pop('mask_check', None)
-            paths = validate_population_paths(mapping, mapping, state['data']['space'], state['data']['resolution'])
-            for analyte in signals['analytes']:
-                load_mask_image(paths[analyte['id']], analyte['label'])
+            audit = _selection(state)['audit']
+            included = set(audit.loc[audit['included'], 'subject_visit'])
+            rows = [row for row in signals['rows'] if row['visit'] in included and row['complete']]
+            if not rows:
+                raise ValueError('Load and include complete signal images in Data before checking population masks.')
+            references = {item['id']: rows[0]['images'][item['components'][0]] for item in signals['analytes']}
+            validate_population_paths(mapping, mapping, state['data']['space'], state['data']['resolution'],
+                                      references=references)
             state['mask_check'] = _mask_identity(state)
         if state.get('mask_check') == _mask_identity(state):
-            st.success('All 3D population masks found. VLAD checks binary values and image grids when the command runs.')
+            st.success('Population mask headers match the signal grids. VLAD checks binary values and all included image grids when the command runs.')
     elif dwi:
         if mask['mode'] == 'white_matter':
             st.caption('Keep white-matter voxels with a finite, nonzero value in every included observation.')
@@ -909,8 +915,9 @@ def compile_plan(state, output):
                      requested_analytes=signals['config']['dwi_series' if modality == 'DWI' else 'metabolites'],
                      source_metabolites=signals['source_metabolites'])
     if mask['mode'] == 'precomputed':
+        references = {item['id']: rows[0]['images'][item['components'][0]] for item in signals['analytes']}
         paths = validate_population_paths(mask['precomputed'], plan_data['metabolites'],
-                                          plan_data['space'], plan_data.get('resolution', ''))
+                                          plan_data['space'], plan_data.get('resolution', ''), references=references)
         mask = mask | {'precomputed': paths}
     plan = {'version': 1, 'output_dir': str(output), 'data': plan_data, 'mask': mask, 'rows': rows, 'model': model,
             'randomise': options, 'covariates_source': state['covars_path']}

@@ -89,6 +89,11 @@ When it changes, VLAD starts using the new folder and leaves the old one intact.
    subject, all criteria must pass. The population mask retains a voxel when
    at least the chosen percentage of the **final included subjects** passes.
    Supplied population masks are used directly, after binary/grid validation.
+   **Load masks** compares the NIfTI shape and affine with an included signal
+   image for each selected output. Filename `space-`, `res-`, and `met-` labels
+   do not determine compatibility; a source-metabolite mask can also be used
+   for its `z_` output when their grids match. VLAD rechecks every included
+   image grid and the mask's binary values when the command runs.
    For DWI, **Common nonzero coverage** keeps voxels that are finite and nonzero
    in every included observation of a series. **White matter with common
    coverage** intersects that coverage with a white-matter mask. For Watson

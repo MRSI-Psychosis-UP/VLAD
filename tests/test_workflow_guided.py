@@ -18,7 +18,8 @@ from vlad.gui.wizard import (METRICS, compile_plan, _contrast_identity,
                              _mask_identity, _table_data)
 from vlad.workflow.core import (read_covariates, discover_metabolites, scan_signals,
                                scan_quality, build_model, parse_contrast_text,
-                               population_mask, parse_analytes)
+                               population_mask, parse_analytes,
+                               validate_population_paths)
 from vlad.workflow.runner import (execute, randomise_command, validate_plan,
                                   _run_randomise, _emit_progress,
                                   _metabolite_progress)
@@ -326,6 +327,58 @@ class GuidedWorkflowTests(GuidedFixture):
         for met in self.data['metabolites']:
             np.testing.assert_array_equal(nib.load(self.base / f'output/{met}/population_mask.nii.gz').get_fdata(),
                                           nib.load(paths[met]).get_fdata())
+
+    def test_selected_mask_uses_header_grid_instead_of_filename_entities(self):
+        mask = self.base / 'space-mni_met-NAANAAG_res-5_desc-qmask_mrsi.nii.gz'
+        nib.save(nib.Nifti1Image(np.ones((2, 2, 2)), np.eye(4)), mask)
+        reference = self.state()['signals']['rows'][0]['images']['CrPCr']
+        with patch.object(nib.Nifti1Image, 'get_fdata',
+                          side_effect=AssertionError('Grid validation must only read headers')):
+            paths = validate_population_paths(
+                {'z-CrPCr': str(mask)}, ['z-CrPCr'], 'MNI', '3',
+                references={'z-CrPCr': reference})
+        self.assertEqual(paths, {'z-CrPCr': str(mask)})
+
+    def test_selected_mask_rejects_actual_grid_mismatch_despite_matching_labels(self):
+        mask = self.base / 'space-MNI_met-NAA_res-3_desc-qmask_mrsi.nii.gz'
+        reference = self.state()['signals']['rows'][0]['images']['NAA']
+        shifted = np.eye(4)
+        shifted[0, 3] = 1
+        for label, shape, affine in [('shape', (3, 2, 2), np.eye(4)),
+                                     ('affine', (2, 2, 2), shifted)]:
+            with self.subTest(label=label):
+                nib.save(nib.Nifti1Image(np.ones(shape), affine), mask)
+                with self.assertRaisesRegex(ValueError, '(grid|affine)'):
+                    validate_population_paths(
+                        {'NAA': str(mask)}, ['NAA'], 'MNI', '3',
+                        references={'NAA': reference})
+
+    def test_selected_population_mask_must_be_3d_even_with_singleton_fourth_axis(self):
+        mask = self.base / 'mask.nii.gz'
+        nib.save(nib.Nifti1Image(np.ones((2, 2, 2, 1)), np.eye(4)), mask)
+        reference = self.state()['signals']['rows'][0]['images']['NAA']
+        with self.assertRaisesRegex(ValueError, '3D'):
+            validate_population_paths(
+                {'NAA': str(mask)}, ['NAA'], 'MNI', '3',
+                references={'NAA': reference})
+
+    def test_gauge_outputs_accept_a_shared_source_mask_with_different_filename_labels(self):
+        state = self.state()
+        state['data'] = {**self.data, 'metabolites': ['z_NAA', 'z_CrPCr']}
+        state['signals'] = scan_signals(state['data'], self.visits)
+        mask = self.base / 'space-mni_met-NAANAAG_res-5_desc-qmask_mrsi.nii.gz'
+        nib.save(nib.Nifti1Image(np.ones((2, 2, 2)), np.eye(4)), mask)
+        state['mask'] = {'mode': 'precomputed', 'coverage': 100.,
+                         'precomputed': {'z-NAA': str(mask), 'z-CrPCr': str(mask)}}
+        state['mask_check'] = _mask_identity(state)
+        state['randomise']['gauge_correction'] = True
+        plan = compile_plan(state, self.base / 'gauge-mask')
+        execute(plan, prepare_only=True)
+        self.assertEqual(plan['data']['metabolites'], ['z-NAA', 'z-CrPCr'])
+        for met in plan['data']['metabolites']:
+            prepared = nib.load(self.base / f'gauge-mask/{met}/population_mask.nii.gz')
+            np.testing.assert_array_equal(prepared.get_fdata(), np.ones((2, 2, 2)))
+            np.testing.assert_array_equal(prepared.affine, np.eye(4))
 
     def test_grid_mismatch_and_source_changes_fail(self):
         plan = self.plan()

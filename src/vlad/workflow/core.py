@@ -15,6 +15,7 @@ import pandas as pd
 from vlad.gui.design import missing_covariate_values, validate_contrasts
 from vlad.gui.subjects import visit_label
 from vlad.preparation.bids import image_entities
+from vlad.workflow.tissues import load_mask_image
 
 
 METABOLITE_LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9.+-]*')
@@ -347,24 +348,31 @@ def local_nifti_path(value) -> Path:
 
 
 def validate_mask_path(value, label, space, resolution='', metabolite='') -> str:
+    """Resolve an explicitly selected mask without interpreting filename labels."""
     path = local_nifti_path(value)
     if not path.is_file():
         raise ValueError(f'{label}: choose an existing mask file ({path}).')
     if not path.name.lower().endswith(('.nii', '.nii.gz')):
         raise ValueError(f'{label}: choose a NIfTI mask ending in .nii or .nii.gz ({path.name}).')
-    entities = image_entities(path).entities
-    for key, expected in [('space', space), ('res', resolution), ('met', metabolite)]:
-        declared = entities.get(key)
-        if key == 'space' and declared and expected and declared.casefold() == expected.casefold():
-            continue
-        if expected and declared and declared != expected:
-            raise ValueError(f'{label}: {path.name} declares {key}-{declared}, expected {key}-{expected}.')
-    # Keep the chosen filename for its BIDS labels even when it is a symlink.
+    # Compatibility comes from NIfTI geometry, not optional naming conventions.
     return str(path.absolute())
 
 
-def validate_population_paths(mapping, metabolites, space, resolution='') -> dict:
-    return {met: validate_mask_path(mapping.get(met, ''), met, space, resolution, met) for met in metabolites}
+def validate_population_paths(mapping, metabolites, space, resolution='', *, references=None) -> dict:
+    """Check selected mask headers against their signal grids without reading voxels."""
+    paths = {met: validate_mask_path(mapping.get(met, ''), met, space, resolution, met) for met in metabolites}
+    for met, path in paths.items():
+        mask = load_mask_image(path, met)
+        if references is not None:
+            if not references.get(met):
+                raise ValueError(f'{met}: load an included signal image before checking the population mask.')
+            reference_path = references[met]
+            reference = load_mask_image(reference_path, f'{met} signal')
+            if mask.shape != reference.shape or not np.allclose(mask.affine, reference.affine, atol=1e-4, rtol=0):
+                raise ValueError(f'{met}: population mask grid/affine does not match the signal image: '
+                                 f'{path} (mask shape={mask.shape}, signal shape={reference.shape}; '
+                                 f'reference={reference_path}). Register/resample the mask upstream.')
+    return paths
 
 
 def build_model(frame: pd.DataFrame, roles: list[dict], centre=True) -> dict:

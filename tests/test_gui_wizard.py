@@ -557,6 +557,39 @@ class GuidedInterfaceTests(GuidedFixture):
         self.assertEqual(app.text_input(key='wf_quality_res').value, '')
         self.assertEqual(app.session_state['guided_workflow']['mask']['metrics'][1]['threshold'], .08)
 
+    def test_precomputed_gauge_masks_check_included_signal_headers_not_filename_labels(self):
+        shifted = np.eye(4)
+        shifted[0, 3] = 1.
+        for met in self.data['metabolites']:
+            self.save(self.visits[0], 'signal', np.ones((2, 2, 2)), met, affine=shifted)
+        mask = self.base / 'space-mni_met-NAANAAG_res-5_desc-qmask_mrsi.nii.gz'
+        nib.save(nib.Nifti1Image(np.ones((2, 2, 2)), np.eye(4)), mask)
+
+        app = self.app()
+        self.load_data(app)
+        app.text_input(key='wf_metabolites').set_value('z_NAA z_CrPCr').run()
+        self.click(app, 'Load NIfTI paths')
+        app.selectbox(key='wf_filter_column').set_value('Age')
+        app.selectbox(key='wf_filter_mode').set_value('At least')
+        app.text_input(key='wf_filter_text').set_value('22').run()
+        self.click(app, '+ Add filter')
+        self.page(app, 1)
+        app.radio(key='wf_mask_mode').set_value('Precomputed mask per metabolite').run()
+        for key in ('wf_mask_z-NAA', 'wf_mask_z-CrPCr'):
+            app.text_input(key=key).set_value(str(mask))
+        app.run()
+        self.click(app, 'Load masks')
+        self.assertIn('mask_check', app.session_state['guided_workflow'])
+        self.assertTrue(any('headers match the signal grids' in item.value for item in app.success))
+
+        mismatched = self.base / 'shifted-mask.nii.gz'
+        nib.save(nib.Nifti1Image(np.ones((2, 2, 2)), shifted), mismatched)
+        app.text_input(key='wf_mask_z-CrPCr').set_value(str(mismatched)).run()
+        next(button for button in app.button if button.label == 'Load masks').click().run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any('grid' in item.value.lower() for item in app.error))
+        self.assertNotIn('mask_check', app.session_state['guided_workflow'])
+
     def test_global_theme_bids_and_local_data_folder_persist(self):
         app = self.app()
         storage = self.base / 'custom-gui-data'
