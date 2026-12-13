@@ -1352,6 +1352,8 @@ domatrix() {
                             "${VLAD_PYTHON_BIN}" "${MATRIX_CREATION_SCRIPT}" "${NAME}" "${MATRIX}" "${GLOBAL_DIR}" 0 "${ANOVA}"
                         fi
                         status=$?
+                        # The SwE helper rewrites the list, so keep SUBJECTS in step with it.
+                        SUBJECTS=($(cat ${GLOBAL_DIR}/Listes/List_${NAME}.txt))
                     fi
 
                     if [[ $status -ne 0 || ! -e ${GLOBAL_DIR}/Results/${NAME}/${MATRIX}_mat.txt ]]; then
@@ -1400,6 +1402,38 @@ domatrix() {
         exit 1
     else
         echo "Matrix found, we are good to go"
+    fi
+}
+
+# Path of the text file recording which subject is in each volume of a 4D card.
+card_order_file() {
+    echo "${GLOBAL_DIR}/Cartes4D/${NAME}/${1%.nii*}_subjects.txt"
+}
+
+write_card_order() {
+    printf '%s\n' "${SUBJECTS[@]}" >"$(card_order_file "$1")"
+}
+
+# An existing 4D card can only be reused if its volumes follow the subject list,
+# because the rows of the design matrix do. Cards made before the order was
+# recorded were merged alphabetically, so they are only valid for sorted lists.
+check_card_order() {
+    local card="$1"
+    local order_file SUBJ expected actual
+    order_file=$(card_order_file "$card")
+
+    if [[ -f "$order_file" ]]; then
+        expected=$(printf '%s\n' "${SUBJECTS[@]}")
+        actual=$(<"$order_file")
+    else
+        expected=$(for SUBJ in "${SUBJECTS[@]}"; do echo "${SUBJ%_*}-${SUBJ#*_}-"; done)
+        actual=$(sort <<<"$expected")
+    fi
+
+    if [[ "$actual" != "$expected" ]]; then
+        echo "The volumes of the existing 4D card ${card} may not be in the same order as Listes/List_${NAME}.txt." >&2
+        echo "Subjects would be paired with the wrong rows of the matrix. Relaunch VLAD with --cards to rebuild the 4D cards." >&2
+        return 1
     fi
 }
 
@@ -1876,6 +1910,8 @@ wrap4dcards() { # This needs to be more flexible...
     local data_type=$1
     local acquisition=$2
     local cardtodo=$3
+    local staged_file
+    local subject_files=()
 
     #for cardtodo in ${TODO[@]}; do
     echo "Creating 4D card for $cardtodo"
@@ -1905,7 +1941,13 @@ wrap4dcards() { # This needs to be more flexible...
             echo "Catching errors : sub : $sub ; visit : $visit ; data_type : $data_type ; acq : $acquisition ; todo : $cardtodo ; compr : $COMPRESSION "
             exit 1
         else
-            cp "$FILE_PATH" "${TARGET_DIR}/${sub}-${visit}-${cardtodo}.nii${COMPRESSION}"
+            staged_file="${TARGET_DIR}/${sub}-${visit}-${cardtodo}.nii${COMPRESSION}"
+            if ! cp "$FILE_PATH" "$staged_file"; then
+                echo "Unable to copy ${FILE_PATH}. Exiting to avoid further errors." >&2
+                rm -f "${subject_files[@]}"
+                exit 1
+            fi
+            subject_files+=("$staged_file")
         fi
     done
     cd $TARGET_DIR
@@ -1917,7 +1959,14 @@ wrap4dcards() { # This needs to be more flexible...
     fi
     #card4dtodo=$(name_4d_file "${data_type}" "${acquisition}" "${cardtodo}" "${NAME}")
 
-    fslmerge -t ${card4dtodo} *-${cardtodo}.nii${COMPRESSION}
+    # Merge in the order of the subject list, like the rows of the design matrix.
+    # A wildcard here would be sorted alphabetically by the shell.
+    if ! fslmerge -t "${card4dtodo}" "${subject_files[@]}"; then
+        echo "Unable to create the 4D card for ${cardtodo}. Exiting." >&2
+        rm -f "${subject_files[@]}"
+        exit 1
+    fi
+    write_card_order "${card4dtodo}"
 
     if [[ ${SMOOTHINGCARDS} == true ]]; then
         if [[ ${type_images} == "mrsi" ]]; then
@@ -1928,12 +1977,13 @@ wrap4dcards() { # This needs to be more flexible...
             card4dsmoothed=$(name_4d_file "${data_type}" "${acquisition}" "${cardtodoS}" "${NAME}")
         fi
         fslmaths ${card4dtodo} -s ${SMOOTHSIGMA} ${card4dsmoothed}
+        write_card_order "${card4dsmoothed}"
         if [[ ${type_images} != "mrsi" ]]; then
-            rm -f ${card4dtodo}
+            rm -f "${card4dtodo}" "$(card_order_file "${card4dtodo}")"
         fi
     fi
 
-    rm -f *-${cardtodo}.nii${COMPRESSION}
+    rm -f "${subject_files[@]}"
     #done
 
 }
@@ -1987,7 +2037,7 @@ wrapmasksmrsi() {
             return 1
         fi
 
-        if [[ ! -f "${TARGET_DIR}/${qmask4dtodo}" ]]; then
+        if [[ ! -f "${TARGET_DIR}/${qmask4dtodo}" || ${DO4D} == true ]]; then
             echo "Creating QMask for ${MET}"
             subject_qmask_files=()
             for SUBJ in "${SUBJECTS[@]}"; do
@@ -2014,8 +2064,10 @@ wrapmasksmrsi() {
                 return 1
             fi
             rm -f "${subject_qmask_files[@]}"
+            write_card_order "$qmask4dtodo"
         else
             echo "4D QMask for ${MET} already exists; checking matrix compatibility."
+            check_card_order "$qmask4dtodo" || return 1
         fi
 
         # Apply the same subject-count check used for the other 4D cards.
@@ -2730,13 +2782,14 @@ if [[ ${PREPARE} == true ]]; then
             exit 1
         fi
         card4dtocheck="${CHECKCARD4D}"
-        if [[ ! -e ${GLOBAL_DIR}/Cartes4D/${NAME}/${analysis_card4d} || ! -e ${GLOBAL_DIR}/Cartes4D/${NAME}/${card4dtocheck} ]]; then #We have to find something else that this DO4D variable...
+        if [[ ! -e ${GLOBAL_DIR}/Cartes4D/${NAME}/${analysis_card4d} || ! -e ${GLOBAL_DIR}/Cartes4D/${NAME}/${card4dtocheck} || ${DO4D} == true ]]; then
             wrap4dcards ${data_type} ${acquisition} ${cardtodo}
 
             echo "Checking matrix and 4D card compatibility"
             checkmatrix_4d "${card4dtocheck}" || exit 1
         else
             echo "Checking matrix and 4D card compatibility"
+            check_card_order "${analysis_card4d}" || exit 1
             checkmatrix_4d "${card4dtocheck}" || exit 1
         fi
     done

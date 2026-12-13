@@ -345,7 +345,7 @@ Prepare now and queue the analysis for later:
 - `--mask wmgmbg`: analyze `white-grey-matter`, `white-matter`, `cortex`, and `subcortical-nuclei`.
 - `--mask onlygrey`, `--mask onlywhite`, `--mask onlygreydetail`, or `--mask cerebellum`: narrower mask presets.
 - `--qualithresh 50`: require at least 50 percent of subjects to have valid quality mask coverage in a voxel. Default is `68`.
-- `--cards`: force recreation of 4D cards. Optionally pass a card suffix after it.
+- `--cards`: force recreation of the 4D cards and 4D QMasks. Volumes are merged in the order of `List_<NAME>.txt`; each card has a `_subjects.txt` file recording that order.
 - `--smooth [sigma]`: create smoothed 4D cards, including MRSI cards. Smoothing is applied before the analysis quality/tissue mask; default sigma is `1`.
 - `--logarithm`: apply log transform before Randomise or SwE.
 - `-p 500`: number of permutations. Default is `300`.

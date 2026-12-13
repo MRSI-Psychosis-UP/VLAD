@@ -305,6 +305,41 @@ def transform_column(df, column_name):
     # Return the localisation, range of integers, and legend
     return df, legend
 
+def check_subject_order(df, list_file):
+    """Stop if the Excel rows do not match the existing subject list, row by row.
+
+    The 4D cards follow the subject list, so the matrix must use the same order.
+    """
+    if not os.path.isfile(list_file):
+        print(f"Subject list not found: {list_file}")
+        sys.exit(1)
+    subject_column = "Nom_dossier"
+    if subject_column not in df.columns:
+        subject_column = input("Enter the name of the column where the subjects are: ").strip()
+        if subject_column not in df.columns:
+            print(f"Column {subject_column} not found in the DataFrame.")
+            sys.exit(1)
+
+    with open(list_file) as file:
+        listed = file.read().split()
+    in_excel = df[subject_column].astype(str).str.strip().tolist()
+    if in_excel == listed:
+        print("The Excel rows match the subject list.")
+        return
+
+    print(f"\nError: the Excel rows do not match the existing list {list_file}. No matrix was created.")
+    if sorted(in_excel) == sorted(listed):
+        print("The subjects are the same but in a different order. Reorder the Excel rows like the list.")
+    else:
+        print("Only in Excel (rows without missing values):", [s for s in in_excel if s not in listed])
+        print("Only in the list:", [s for s in listed if s not in in_excel])
+        print("Correct the Excel sheet, or use another analysis name (-n) for this group of subjects.")
+    for row, (excel_subject, list_subject) in enumerate(zip(in_excel, listed), start=1):
+        if excel_subject != list_subject:
+            print(f"First difference at row {row}: Excel {excel_subject}, list {list_subject}")
+            break
+    sys.exit(1)
+
 def read_and_export_columns(file_path, selected_sheet, output_dir, matrix_name, analysis_name):
     """ Read user-specified columns from an Excel file and write them to a text file. """
     # Load the selected sheet from the Excel file
@@ -335,6 +370,9 @@ def read_and_export_columns(file_path, selected_sheet, output_dir, matrix_name, 
     
     # Remove rows with NA values
     df_selected = df_selected.dropna()
+
+    if make_list == 0:
+        check_subject_order(df.drop(na_indices), os.path.join(output_dir_list, f"List_{name}.txt"))
 
     # Display the number of deleted rows
     num_deleted_rows = len(rows_with_na)
