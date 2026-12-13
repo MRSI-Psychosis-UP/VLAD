@@ -41,12 +41,17 @@ METABSUM7T5=("NAANAAG" "GluGln")
 METABSUM7T9=("NAA" "NAAG" "CrPCr" "Glu" "Gln" "Ins" "GPCPCh" "GSH" "GABA")
 
 OVERWRITE=false
+CLR_ONLY=false
 B0_MODE="3"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
     --overwrite)
         OVERWRITE=true
+        shift
+        ;;
+    --clr-only) # Add the CLR maps to a cohort already prepared for MRSI
+        CLR_ONLY=true
         shift
         ;;
     --b0)
@@ -213,6 +218,8 @@ append_unique() {
 METABSUM_EXPORT=()
 METABQUOTIENTS_EXPORT=()
 METAB_EXPORT=()
+METABCLR_EXPORT=()
+CLR_FAILED=()
 PREPARED_MASK_PATHS=()
 PARSED_MASK_ENTRIES=()
 PREP_MASK_PYTHON=""
@@ -1254,6 +1261,113 @@ resolve_mrsi_quality_input() {
     return 1
 }
 
+# Create the centred log-ratio (CLR) maps and the CLR QMask of one subject.
+# Must be launched from the directory of the subject's MRSI files. Only the set of
+# 5 metabolites is used, also at 7T (suffix CLR5) : NAAG and Gln alone are too
+# unstable, and one bad metabolite changes the CLR of all the others.
+make_clr_maps() {
+    local sub="$1" visit="$2" file="$3" clr_label="$4"
+    local MET filename input output
+    local maps=() qmasks=() outputs=() all_exist=true
+    local output_qmask
+    output_qmask="$PWD/$(name_subject_file_mrsi "$sub" "$visit" mrsi "$clr_label" QMask "$MRSI_COMPRESSED")"
+
+    for MET in "${METABSUM3T[@]}"; do
+        output="$PWD/$(name_subject_file_mrsi "$sub" "$visit" mrsi "${MET}${clr_label}" "$file" "$MRSI_COMPRESSED")"
+        outputs+=("$output")
+        [[ -f "$output" ]] || all_exist=false
+    done
+    [[ -f "$output_qmask" ]] || all_exist=false
+
+    # The maps and the mask belong together, so they are made or kept together.
+    if [[ "$all_exist" == true && ${OVERWRITE} != true ]]; then
+        echo "CLR maps exist, skipping (use --overwrite to recompute)"
+    else
+        for MET in "${METABSUM3T[@]}"; do
+            filename=$(name_subject_file_mrsi "$sub" "$visit" mrsi "$MET" "$file" "$MRSI_COMPRESSED")
+            input=$(resolve_mrsi_quality_input "$filename") || return 1
+            maps+=("$input")
+            filename=$(name_subject_file_mrsi "$sub" "$visit" mrsi "$MET" QMask "$MRSI_COMPRESSED")
+            input=$(resolve_mrsi_quality_input "$filename") || return 1
+            qmasks+=("$input")
+        done
+        "$PREP_MASK_PYTHON" "${script_dir}/compute_clr_alpha1.py" --maps "${maps[@]}" --qmasks "${qmasks[@]}" \
+            --outputs "${outputs[@]}" --output-qmask "$output_qmask" || return 1
+    fi
+
+    for MET in "${METABSUM3T[@]}"; do
+        append_unique METABCLR_EXPORT "${MET}${clr_label}"
+    done
+}
+
+report_clr_failures() {
+    (( ${#CLR_FAILED[@]} == 0 )) && return 0
+    echo "/!\\ WARNING : no CLR maps for ${#CLR_FAILED[@]} subject(s) : ${CLR_FAILED[*]}" >&2
+    echo "VLAD can't do a --clr analysis that includes them." >&2
+}
+
+# Add the CLR maps to a cohort that has already been prepared, without redoing the
+# configuration. The existing maps and QMasks are only read.
+mrsi_clr_only() {
+    local SUBJ sub visit filename file_path description clr_label="CLR"
+    local candidates=() subjects=()
+
+    cd "$GLOBAL_DIR" || return 1
+    if [[ ! -f config_mrsi.sh ]]; then
+        echo "No config_mrsi.sh in $GLOBAL_DIR. Do the normal MRSI preparation first." >&2
+        return 1
+    fi
+    unset MRSI_ANALYSIS_DESCRIPTION MRSI_COMPRESSED METABSUM METABCLR MRSI_FILES_VALIDATED
+    source config_mrsi.sh
+    ensure_mask_python || return 1
+
+    # 7T cohorts are recognized by their SumMetabs5 maps.
+    [[ " ${METABSUM[*]} " == *" SumMetabs5 "* ]] && clr_label="CLR5"
+
+    # Configurations made by older versions don't have these two values.
+    if [[ -z "${MRSI_COMPRESSED+set}" ]]; then
+        MRSI_COMPRESSED=""
+        [[ "$NII_DIR_MRSI_compression" == y* ]] && MRSI_COMPRESSED=".gz"
+    fi
+    description="${MRSI_ANALYSIS_DESCRIPTION:-}"
+    if [[ -z "$description" ]]; then
+        for filename in "${MRSI_FILES_VALIDATED[@]}"; do
+            [[ "$filename" == crlb || "${filename,,}" == qmask ]] || candidates+=("$filename")
+        done
+        if (( ${#candidates[@]} != 1 )); then
+            echo "Set MRSI_ANALYSIS_DESCRIPTION in config_mrsi.sh. Candidates: ${candidates[*]:-<none>}" >&2
+            return 1
+        fi
+        description="${candidates[0]}"
+    fi
+
+    subjects=($(cat "$LIST_ALL_SUBJECTS"))
+    for SUBJ in "${subjects[@]}"; do
+        sub=${SUBJ%_*}
+        visit=${SUBJ#*_}
+        echo "===== CLR of $SUBJ ====="
+        filename=$(name_subject_file_mrsi "$sub" "$visit" mrsi "${METABSUM3T[0]}" "$description" "$MRSI_COMPRESSED")
+        file_path=$(find "$NII_DIR_MRSI" -type f -name "$filename" -print -quit 2>/dev/null)
+        if [[ -z "$file_path" ]]; then
+            echo "File not found: $filename" >&2
+            CLR_FAILED+=("$SUBJ")
+        elif ! cd "$(dirname "$file_path")" || ! make_clr_maps "$sub" "$visit" "$description" "$clr_label"; then
+            CLR_FAILED+=("$SUBJ")
+        fi
+    done
+
+    report_clr_failures
+    if (( ${#METABCLR_EXPORT[@]} == 0 )); then
+        echo "No CLR map was created. config_mrsi.sh is unchanged." >&2
+        return 1
+    fi
+    cd "$GLOBAL_DIR" || return 1
+    if [[ "${METABCLR[*]}" != "${METABCLR_EXPORT[*]}" ]]; then
+        write_config_array config_mrsi.sh METABCLR "${METABCLR_EXPORT[@]}"
+    fi
+    echo "CLR maps ready for $(( ${#subjects[@]} - ${#CLR_FAILED[@]} )) of ${#subjects[@]} subjects. Use --clr in VLAD."
+}
+
 process_mrsi_nii() {
 
     local file=$1
@@ -1323,6 +1437,7 @@ process_mrsi_nii() {
         echo $FILE_PATH
         if [[ -z "$FILE_PATH" ]]; then
             echo "File not found for ${file_name}, skipping subject ${SUBJ}"
+            [[ "$file" == "$MRSI_ANALYSIS_DESCRIPTION" ]] && CLR_FAILED+=("$SUBJ")
             continue
         fi
 
@@ -1330,6 +1445,7 @@ process_mrsi_nii() {
 
         cd "$directory_towork" || return 1
 
+        local clr_subject_done=false
         for MODE in "${modes[@]}"; do
             set_mode_vars "$MODE"
             METAB=("${active_metabs[@]}")
@@ -1492,7 +1608,21 @@ process_mrsi_nii() {
                     fslmaths ${COMMAND_SUM_MASK[@]}
                 fi
             fi
+
+            # CLR on the set of 5 metabolites, for the files that VLAD will analyze
+            if [[ "$MODE" != "7" && "$file" == "$MRSI_ANALYSIS_DESCRIPTION" && -n "$PREP_MASK_PYTHON" ]]; then
+                echo "Mode ${MODE}: Doing centred log-ratios (CLR)"
+                local clr_label="CLR"
+                [[ "$MODE" == "7as3" ]] && clr_label="CLR5"
+                if make_clr_maps "$sub" "$visit" "$file" "$clr_label"; then
+                    clr_subject_done=true
+                fi
+            fi
         done
+
+        if [[ "$clr_subject_done" == false && "$file" == "$MRSI_ANALYSIS_DESCRIPTION" && -n "$PREP_MASK_PYTHON" ]]; then
+            CLR_FAILED+=("$SUBJ")
+        fi
     done
 
 }
@@ -1606,12 +1736,18 @@ mrsi_do() {
         echo "No MRSI mask list provided or no validated files. Skipping mask preparation for MRSI."
     fi
 
+    if ! ensure_mask_python; then
+        echo "/!\\ WARNING : the CLR maps will not be made. Add them later with --clr-only." >&2
+    fi
+
     for file_mrsi_val in ${MRSI_FILES_VALIDATED[@]}; do
         echo "======== Doing file $file_mrsi_val ======="
         process_mrsi_nii "${file_mrsi_val}"
     done
 
+    report_clr_failures
     cd ${GLOBAL_DIR}
+    write_config_array config_mrsi.sh METABCLR "${METABCLR_EXPORT[@]}"
     write_config_array config_mrsi.sh METAB "${METAB_EXPORT[@]}"
     write_config_array config_mrsi.sh METABSUM "${METABSUM_EXPORT[@]}"
     write_config_array config_mrsi.sh METABQUOTIENTS "${METABQUOTIENTS_EXPORT[@]}"
@@ -2037,6 +2173,11 @@ if ! load_global_config "$active_global_config"; then
     exit 1
 fi
 echo "Sourced: $active_global_config"
+
+if [[ ${CLR_ONLY} == true ]]; then
+    mrsi_clr_only
+    exit $?
+fi
 
 #############GLOBAL#######
 # Associative array to store variable names and values

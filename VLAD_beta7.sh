@@ -400,6 +400,7 @@ display_help() {
     echo "  --metabs   		         If you want to do only one or more specific metabs on absolute value. If you put \"none\" after it, no absolute metabs will be done. The matabolites mades are different than the one with the RatioSum"
     echo "  -s, --sum [value]        With the sum of metabolites. By default will do the 5 metabolites + SumMetabs, but you can specify the ones you want."
     echo "  -q, --quotients [value]  Metabolites quotients, NAAonCr GlxonCr ChoonCr InsonNAA InsonGlx InsonCho GlxonNAA GlxonCho ChoonNAA. Same as sum, by default all will be done but you can choose some. Globs are supported (quote in zsh, e.g. '*onCrPCr')"
+    echo "  --clr [value]            Centred log-ratio (CLR) : ln of each metabolite minus the mean ln of the 5 metabolites. By default all 5 will be done but you can choose some (e.g. --clr NAANAAG). Always the set of 5, also at 7T. Not with --smooth, --logarithm or --longitudinal"
     echo "  -d, --description        ONLY for STRUCTURAL or DTI : select the description of files you want to do the analysis. If nothing is put here, all the validated files will be analyzed"
     echo ""
     echo "  -p, --perm <value>	     Number of permutations By default 300"
@@ -452,6 +453,8 @@ MODALITY="FiltBasic"
 CONFIRMATION=false
 CLUSTER=false # To keep ?
 QUOTIENTS=false
+CLR=false
+METABCLR=()
 CONFIRMATION_MASKS=false
 REMAKEALL=false
 ANOVA=0
@@ -687,6 +690,15 @@ while [[ $# -gt 0 ]]; do
             done
         fi
         ;;
+    --clr)
+        CLR=true
+        shift
+        METABCLRprompted=()
+        while [[ "$1" != "-"* && "$#" -gt 0 ]]; do
+            METABCLRprompted+=("$1")
+            shift
+        done
+        ;;
     --difflipid)
         DIFFLIPID=true
         mrsi_maps_dir="${lipidmod_maps}"
@@ -856,6 +868,24 @@ if [[ -z $type_images ]]; then
     echo "We don't know which type of images you want to anaylze you want to do. Please provide it with the argument -t"
     display_help
     exit 1
+fi
+
+if [[ ${CLR} == true ]]; then
+    clr_problem=""
+    if [[ "${type_images,,}" != "mrsi" ]]; then
+        clr_problem="it only exists for MRSI"
+    elif [[ ${LONGITUDINAL} == true ]]; then
+        clr_problem="it is only available for transversal analyses for the moment"
+    elif [[ ${LOGARITHM} == true ]]; then
+        clr_problem="the CLR is already a logarithm, remove --logarithm"
+    elif [[ ${SMOOTHINGCARDS} == true ]]; then
+        # Voxels without data are 0, which is a real CLR value : smoothing would mix them in.
+        clr_problem="smoothing is not possible with the CLR, remove --smooth"
+    fi
+    if [[ -n "$clr_problem" ]]; then
+        echo "--clr can't be used here : ${clr_problem}." >&2
+        exit 1
+    fi
 fi
 
 if [[ -n "$cohort_arg" ]]; then
@@ -1071,6 +1101,41 @@ mrsi)
     elif [[ ${QUOTIENTS} == true && -z ${METABQUOTIENTSprompted} ]]; then
         TODO+=(${METABQUOTIENTS[@]})
     fi
+
+    # CLR : always computed on the set of 5 metabolites, whatever is asked here
+    CLR_LABEL="CLR"
+    [[ "${B0_MODE}" != "3" ]] && CLR_LABEL="CLR5"
+    METABCLR_ACTIVE=()
+    for item in "${METABCLR[@]}"; do
+        [[ "$item" == *"${CLR_LABEL}" ]] && METABCLR_ACTIVE+=("$item")
+    done
+    if [[ ${CLR} == true ]]; then
+        if (( ${#METABCLR_ACTIVE[@]} == 0 )); then
+            if (( ${#METABCLR[@]} > 0 )); then
+                echo "No ${CLR_LABEL} maps with --b0 ${B0_MODE}. This cohort has : ${METABCLR[*]}. Check the --b0 option." >&2
+            else
+                echo "This cohort has no CLR maps. Create them with : ./Prep_VLAD_b6.1.sh --clr-only" >&2
+            fi
+            exit 1
+        fi
+        if [[ "${B0_MODE}" == "7" ]]; then
+            echo "The CLR is done on the set of 5 metabolites (CLR5), also with --b0 7."
+        fi
+        if (( ${#METABCLRprompted[@]} > 0 )); then
+            for item in "${METABCLRprompted[@]}"; do
+                item="${item%"${CLR_LABEL}"}${CLR_LABEL}" # NAANAAG and NAANAAGCLR are both accepted
+                if [[ " ${METABCLR_ACTIVE[*]} " == *" ${item} "* ]]; then
+                    TODO+=("$item")
+                else
+                    echo "${item} is not a recognized CLR metabolite. Possible : ${METABCLR_ACTIVE[*]}" >&2
+                    exit 1
+                fi
+            done
+        else
+            TODO+=("${METABCLR_ACTIVE[@]}")
+        fi
+    fi
+    METABCLR=("${METABCLR_ACTIVE[@]}")
 
     ;;
 dti)
@@ -1690,6 +1755,19 @@ strip_ratio_suffix() {
     fi
 }
 
+# Name of the QMask to use for an analyzed map. A quotient or a CLR depends on
+# several metabolites, so it needs the mask that combines all of them.
+qmask_met_for() {
+    local met="$1" item
+    for item in "${METABQUOTIENTS[@]}"; do
+        [[ "$item" == "$met" ]] && echo "$SUM_METAB_LABEL" && return 0
+    done
+    for item in "${METABCLR[@]}"; do
+        [[ "$item" == "$met" ]] && echo "$CLR_LABEL" && return 0
+    done
+    strip_ratio_suffix "$met"
+}
+
 compare_nifti_files() {
     file1="$1"
     file2="$2"
@@ -1989,24 +2067,11 @@ wrap4dcards() { # This needs to be more flexible...
 }
 
 build_required_mrsi_qmasks() {
-    local analysis_item quotient required existing
-    local is_quotient
+    local analysis_item required existing
 
     MetabQMask=()
     for analysis_item in "${TODO[@]}"; do
-        is_quotient=false
-        for quotient in "${METABQUOTIENTS[@]}"; do
-            if [[ "$analysis_item" == "$quotient" ]]; then
-                is_quotient=true
-                break
-            fi
-        done
-
-        if [[ "$is_quotient" == true ]]; then
-            required="$SUM_METAB_LABEL"
-        else
-            required=$(strip_ratio_suffix "$analysis_item")
-        fi
+        required=$(qmask_met_for "$analysis_item")
 
         [[ -n "$required" ]] || continue
         for existing in "${MetabQMask[@]}"; do
@@ -2199,7 +2264,7 @@ randoanalyze() {
         fi
     done
 
-    met_quali=$(strip_ratio_suffix "${MET}")
+    met_quali=$(qmask_met_for "${MET}")
 
     cd ${GLOBAL_DIR}/Results/${NAME}/${MET}/${MATRIX}
     CARD4D_path="${GLOBAL_DIR}/Cartes4D/${NAME}/"
@@ -2433,7 +2498,7 @@ randoextract() {
         fi
     done
 
-    met_quali=$(strip_ratio_suffix "${MET}")
+    met_quali=$(qmask_met_for "${MET}")
 
     CARD4D_path="${GLOBAL_DIR}/Cartes4D/${NAME}"
 
@@ -2580,7 +2645,7 @@ sweprocess() {
         fi
     done
 
-    met_quali=$(strip_ratio_suffix "${MET}")
+    met_quali=$(qmask_met_for "${MET}")
 
     CARD4D_path="${GLOBAL_DIR}/Cartes4D/${NAME}"
 

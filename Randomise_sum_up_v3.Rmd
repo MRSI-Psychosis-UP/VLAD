@@ -222,6 +222,8 @@ for (column_name in column_names) {
   acq <- parts_column_name[3]
   mask <- parts_column_name[4]
   contrast <- parts_column_name[5]
+  # Centred log-ratios have no concentration unit and can be negative
+  Met_label <- if (grepl("CLR5?$", Met)) paste(Met, "(centred log-ratio)") else Met
   
   if (type_analysis != "continuous") {
     plot <- ggbetweenstats(
@@ -229,7 +231,7 @@ for (column_name in column_names) {
   x = group,
   y = !!sym(column_name),
   xlab = "Group",
-  ylab = Met,
+  ylab = Met_label,
   bf.message = FALSE,
   caption = paste("File:", acq, ", Mask:", mask, ",", contrast, ", Nb permutations: ", number_permutations),
   pairwise.display = "significant",
@@ -249,7 +251,7 @@ for (column_name in column_names) {
                            x = !!sym(variable_interest), 
                            y = !!sym(column_name),
                            xlab = variable_interest, 
-                           ylab = Met, 
+                           ylab = Met_label, 
                            bf.message = FALSE,
                            caption = paste("File:", acq, ", Mask:", mask, ",", contrast, ", Nb permutations: ", number_permutations),
                            ggtheme = theme_classic(),

@@ -11,6 +11,7 @@ This repository contains the current bash workflow and the Python/R helper files
 - `create_matrix_randoMRSI_beta7.py`: design and contrast matrix creation for standard Randomise analyses.
 - `create_matrix_VLADlov_swe_alpha2.py`: design, contrast, and subject file creation for FSL SwE longitudinal analyses.
 - `create_matrix_VLADlov_afni_alpha1.py`: optional AFNI `3dLME` helper.
+- `compute_clr_alpha1.py`: centred log-ratio (CLR) maps and CLR quality mask of one subject, called by the preparation script.
 - `resample_masks_b3_replace.py`: mask resampling helper used during preparation.
 - `snapshot_results_randomise_beta5.py`: PNG snapshot generation for significant maps.
 - `Randomise_sum_up_v3.Rmd`: Randomise HTML summary.
@@ -341,6 +342,7 @@ Prepare now and queue the analysis for later:
 - `--metabs none`: skip absolute metabolite analyses.
 - `-s` or `--sum`: include sum and ratio-to-sum analyses. Without values, VLAD uses all configured sum outputs. With values, it restricts to selected sum/ratio outputs.
 - `-q` or `--quotients`: include metabolite quotient analyses. You can list exact quotients or shell globs. Quote globs in zsh, for example `-q '*onCrPCr'`.
+- `--clr [MET1 MET2]`: include centred log-ratio (CLR) analyses of all 5 metabolites, or only of the selected ones. See [Centred log-ratio](#centred-log-ratio-clr).
 - `--mask wmgm`: analyze `white-grey-matter`, `white-matter`, and `grey-matter`.
 - `--mask wmgmbg`: analyze `white-grey-matter`, `white-matter`, `cortex`, and `subcortical-nuclei`.
 - `--mask onlygrey`, `--mask onlywhite`, `--mask onlygreydetail`, or `--mask cerebellum`: narrower mask presets.
@@ -365,6 +367,30 @@ For help:
 ```bash
 ./VLAD_beta7.sh --help
 ```
+
+## Centred log-ratio (CLR)
+
+In each voxel, `CLR(x) = ln(x) - mean(ln(NAANAAG, CrPCr, GPCPCh, Ins, GluGln))`. It is an alternative to the ratio to the sum of metabolites, for transversal MRSI analyses only.
+
+New MRSI preparations create the CLR maps automatically. To add them to a cohort that is already prepared, without redoing its configuration, run the command below and select the cohort. Existing maps and quality masks are only read; the CLR files are created next to them and `METABCLR` is added to `config_mrsi.sh`.
+
+```bash
+./Prep_VLAD_b6.1.sh --clr-only
+```
+
+If the concentration maps or quality masks change later, recreate the CLR maps with `./Prep_VLAD_b6.1.sh --overwrite --clr-only`.
+
+Example, CLR only:
+
+```bash
+./VLAD_beta7.sh -c ARMS -t MRSI -n PatientsVsControls -m GroupAgeSex --metabs none --clr
+```
+
+- Maps are named `NAANAAGCLR`, `CrPCrCLR`... at 3T, and `NAANAAGCLR5`, `CrPCrCLR5`... at 7T (`--b0 7` or `--b0 7as3`). The set of 5 is also used at 7T because `NAAG` and `Gln` alone are too unstable.
+- Selecting one metabolite only limits what is tested. The mean always uses the 5 metabolites.
+- The CLR quality mask keeps a voxel only if the 5 metabolites have good quality and a value above 0. It is used for all the CLR maps.
+- `--clr` is refused with `--smooth`, `--logarithm` and `--longitudinal`.
+- A CLR is relative to the geometric mean of the set. The 5 CLR values sum to 0 in each voxel, so if one metabolite increases alone, the CLR of the 4 others decreases. Interpret the 5 results together, with the absolute values or the quotients.
 
 ## Files intentionally not committed
 
