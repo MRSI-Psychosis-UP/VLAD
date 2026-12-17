@@ -19,7 +19,8 @@ from vlad.gui.file_picker import path_input
 from vlad.gui.templates import (_cache_home, fetch_anatomical_image, fsl_white_matter, list_anatomical_images,
                                 tissue_probabilities,
                                 white_matter_probability)
-from vlad.workflow.core import (build_model, discover_dwi_series, discover_metabolites, dwi_grouped_series_label,
+from vlad.paths import project_root
+from vlad.workflow.core import (GAUGE_INPUT_METABOLITES, build_model, discover_dwi_series, discover_metabolites, dwi_grouped_series_label,
                                 index_images, parse_contrast_text, population_masks_from_folder, read_covariates, scan_signals, scan_quality, signature,
                                 validate_mask_path, validate_output_location, validate_population_paths)
 from vlad.workflow.parallel import available_cpu_threads, parallel_settings
@@ -33,6 +34,15 @@ METRICS = [
     {'name': 'fwhm', 'desc': 'fwhm', 'scope': 'Global', 'unit': 'Hz', 'operator': '<', 'threshold': .1},
     {'name': 'crlb', 'desc': 'crlb', 'scope': 'Metabolite', 'unit': 'pc', 'operator': '<', 'threshold': 20.},
 ]
+ANATOMICAL_MASKS = {
+    'No anatomical restriction': ('none', None),
+    'White matter only': ('white_matter', 'HarvardOxford-white-matter.nii.gz'),
+    'Gray matter only': ('grey_matter', 'HarvardOxford-grey-matter.nii.gz'),
+    'Cortical gray matter only': ('cortex', 'HarvardOxford-cortex.nii.gz'),
+    'Subcortical nuclei only': ('subcortical', 'HarvardOxford-subcortical-nuclei.nii.gz'),
+    'White + gray matter, excluding cerebellum': ('exclude_cerebellum', 'HarvardOxford-white-grey-matter.nii.gz'),
+    'Custom binary mask': ('custom', None),
+}
 TRANSIENT_WIDGETS = {'wf_add_filter', 'wf_reset_filter', 'wf_scan_metabolites', 'wf_gauge_correction',
                      'wf_dwi_combine_run_acq'}
 TRANSIENT_PREFIXES = ('wf_remove_filter_', 'wf_table_', 'wf_roles_', 'wf_metrics')
@@ -112,7 +122,7 @@ def _scan_metabolite_folder(folder):
             + (f' ({active}).' if active else '.') + hint)
         return
     derived = [item for item in re.split(r'[,\s]+', st.session_state.get('wf_metabolites', ''))
-               if '/' in item or re.match(r'^z_?[A-Z]', item)]
+               if '/' in item or re.match(r'^[gz]_?[A-Z]', item)]
     st.session_state['wf_metabolites'] = ' '.join([*labels, *derived])
     st.session_state['wf_metabolite_scan_message'] = (
         f'Found {len(labels)} metabolite label{"s" if len(labels) != 1 else ""} '
@@ -123,7 +133,9 @@ def _paths(config):
     if config.get('modality') == 'DWI':
         return {key: config[key] for key in ('modality', 'folder', 'space', 'resolution', 'dwi_series', 'combine_run_acq')
                 if key in config}
-    return {key: config.get(key, '') for key in ('folder', 'space', 'resolution', 'desc')} | {'metabolites': config.get('metabolites', [])}
+    return {key: config.get(key, '') for key in ('folder', 'space', 'resolution', 'desc')} | {
+        'metabolites': config.get('metabolites', []),
+        'gauge_metabolites': config.get('gauge_metabolites', [])}
 
 
 def _quality_selection(mask):
@@ -137,7 +149,7 @@ def _signals(state):
 
 
 def _mask_identity(state):
-    return signature([state.get('mask', {}).get('precomputed', {}),
+    return signature([state.get('mask', {}).get('precomputed', {}), state.get('mask', {}).get('anatomical', {}),
                       _paths(state.get('data', {}))])
 
 
@@ -382,6 +394,7 @@ def _mrsi_config(folder):
     return {'folder': folder.strip(), 'space': values.get('wf_space', '').strip().removeprefix('space-'),
             'metabolites': [item.removeprefix('met-') for item in re.split(
                 r'[,\s]+', values.get('wf_metabolites', '').strip()) if item],
+            'gauge_metabolites': list(values.get('wf_gauge_metabolites', [])),
             'desc': values.get('wf_desc', '').strip().removeprefix('desc-'),
             'resolution': values.get('wf_resolution', '').strip().removeprefix('res-')}
 
@@ -397,22 +410,39 @@ def _mrsi_fields(state, folder):
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
     st.text_input('Space · space-', key='wf_space')
-    metabolite_field, metabolite_scan = st.columns([3, 1], vertical_alignment='bottom')
+    metabolite_field, metabolite_scan, gauge_column = st.columns([3, 1, 1], vertical_alignment='bottom')
     metabolite_field.text_input(
         'Metabolites and ratios', key='wf_metabolites',
-        help='List raw map labels, ratios and gauge-map contrasts, separated by spaces or commas. Examples: Glu; Glu/GABA; Glu/(Glu+GABA); (Glu+GABA)/Gln; z_Glu; zGlu-zGABA. Ratio expressions must not contain spaces.')
+        help='List raw map labels, ratios and gauge-map contrasts, separated by spaces or commas. Examples: Glu; Glu/GABA; Glu/(Glu+GABA); (Glu+GABA)/Gln; g_Glu; gGlu-gGABA. Ratio expressions must not contain spaces.')
     metabolite_scan.button(
         'Scan folder', disabled=not folder.strip(),
         help='Recursively inspect NIfTI filenames and propose their distinct met- labels. Image data is not opened.',
         on_click=_scan_metabolite_folder, args=(folder.strip(),), use_container_width=True)
+    selected_gauge_maps = st.session_state.get('wf_gauge_metabolites')
+    if selected_gauge_maps is None:
+        selected_gauge_maps = list(GAUGE_INPUT_METABOLITES)
+    else:
+        selected_gauge_maps = [name for name in selected_gauge_maps if name in GAUGE_INPUT_METABOLITES]
+        if not selected_gauge_maps:
+            selected_gauge_maps = list(GAUGE_INPUT_METABOLITES)
+    st.session_state['wf_gauge_metabolites'] = selected_gauge_maps
+    with gauge_column.popover('Gauge inputs', help='Choose which of the nine base metabolites contribute to the gauge. All nine are selected by default.'):
+        st.multiselect('Include in gauge calculation', options=list(GAUGE_INPUT_METABOLITES),
+                       key='wf_gauge_metabolites',
+                       help='This is independent of maps being analyzed. Deselect NAAG here to keep analyzing NAAG without including it in the gauge.')
+        st.caption('Available without scanning the folder. This fixed list is independent of analysis-map discovery; Scan folder only fills the analysis field. At least two must be selected when using a g_ map.')
+    a, b = st.columns(2)
+    a.text_input('Signal descriptor · desc- (optional)', key='wf_desc')
+    b.text_input('Resolution · res- (optional)', key='wf_resolution')
     if message := st.session_state.get('wf_metabolite_scan_message'):
         st.success(message)
     if error := st.session_state.get('wf_metabolite_scan_error'):
         st.warning(error)
-    st.caption('Use Glu for the supplied map and z_Glu to spatially z-score and remove the common gauge within each subject. Include at least two distinct input maps, for example z_Glu GABA. Use plain labels for inputs already gauge-corrected. For a gauge-map difference, include its component maps too, for example z_Glu z_GABA zGlu-zGABA.')
-    a, b = st.columns(2)
-    a.text_input('Signal descriptor · desc- (optional)', key='wf_desc')
-    b.text_input('Resolution · res- (optional)', key='wf_resolution')
+    st.caption('Use Glu for the supplied map to analyze its raw, ungauged values; use g_Glu to activate gauge correction for that analysis. '
+               'The gauge standardizes each subject on finite, nonzero signal support and does not use quality/anatomical masks; '
+               'those masks restrict each map only for testing. '
+               'Choose at least two gauge inputs in the popup. Use plain labels for inputs already gauge-corrected. '
+               'For a gauge-map difference, include its component maps too, for example g_Glu g_GABA gGlu-gGABA.')
     return _mrsi_config(folder)
 
 
@@ -567,11 +597,36 @@ def _use_masks_from_signal_folder(state):
         st.session_state['wf_mask_mode'] = 'Precomputed mask per metabolite'
         for name, path in paths.items():
             st.session_state[f'wf_mask_{name}'] = path
-        state['mask'] = {'mode': 'precomputed', 'modality': 'MRSI', 'coverage': 100., 'precomputed': paths}
+        anatomical = state.get('mask', {}).get('anatomical', {'kind': 'none'})
+        state['mask'] = {'mode': 'precomputed', 'modality': 'MRSI', 'coverage': 100.,
+                         'precomputed': paths, 'anatomical': anatomical}
         state['mask_check'] = _mask_identity(state)
     except (OSError, ValueError) as exc:
         state['population_mask_error'] = str(exc)
         state['population_mask_error_identity'] = signature(_paths(state['data']))
+
+
+def _anatomical_mask_input():
+    """Configure an optional anatomical ROI that is intersected with each QC mask."""
+    choice = st.selectbox('Anatomical restriction', list(ANATOMICAL_MASKS), key='wf_anatomical_mask')
+    kind, filename = ANATOMICAL_MASKS[choice]
+    if kind == 'none':
+        st.caption('Use each metabolite’s own quality or precomputed population mask without an anatomical restriction.')
+        return {'kind': kind}
+    if kind == 'custom':
+        path = path_input('Custom binary anatomical mask', key='wf_anatomical_custom',
+                          extensions=NIFTI_EXTENSIONS,
+                          help='Choose a 3D binary NIfTI already registered to the selected MRSI space.')
+    else:
+        path = str(project_root() / 'Masks' / filename)
+        st.caption(f'Bundled Harvard–Oxford mask: {path}')
+    if kind == 'custom':
+        st.warning('Resampling matches the voxel grid; it does not register anatomy. Use this mask only if it is already registered to your selected MRSI space.')
+    else:
+        st.warning('The bundled Harvard–Oxford masks use legacy MNI coordinates. Resampling matches the voxel grid; it does not register anatomy. Use this mask only if it is already registered to your selected MRSI space.')
+    confirmed = st.checkbox('I confirm this mask is already registered to the selected MRSI image space',
+                            key=f'wf_anatomical_registered_{kind}')
+    return {'kind': kind, 'path': path.strip(), 'registered': confirmed}
 
 
 def mask_page(state):
@@ -596,6 +651,8 @@ def mask_page(state):
     previous = state.get('mask', {})
     mask = {'mode': modes[choice], 'modality': 'DWI' if dwi else 'MRSI',
             'coverage': 100. if dwi else (previous.get('coverage', 68.) if previous.get('modality') != 'DWI' else 68.)}
+    if not dwi:
+        mask['anatomical'] = _anatomical_mask_input()
     if mask['mode'] == 'precomputed':
         st.caption('Masks must match the signal image shape and affine. Filename space-, res- and met- labels do not determine compatibility.')
         mapping = {}
@@ -967,6 +1024,8 @@ def compile_plan(state, output):
                      analytes=signals['analytes'],
                      requested_analytes=signals['config']['dwi_series' if modality == 'DWI' else 'metabolites'],
                      source_metabolites=signals['source_metabolites'])
+    if modality == 'MRSI':
+        plan_data['gauge_metabolites'] = list(signals['config'].get('gauge_metabolites', []))
     if mask['mode'] == 'precomputed':
         references = {item['id']: rows[0]['images'][item['components'][0]] for item in signals['analytes']}
         paths = validate_population_paths(mask['precomputed'], plan_data['metabolites'],

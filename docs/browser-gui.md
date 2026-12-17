@@ -48,21 +48,26 @@ When it changes, VLAD starts using the new folder and leaves the old one intact.
    excluded, and a ratio's subject mask is the intersection of its components'
    quality masks.
 
-   Gauge-corrected maps use a `z` prefix: `z_Glu` selects the gauge-corrected
-   Glu map, and `zGlu-zGABA` tests the difference between corrected Glu and GABA
-   maps. Include each component map too, as raw entries or `z` entries, for
-   example `z_Glu z_GABA zGlu-zGABA`. The prefix activates gauge correction
+   Gauge-corrected maps use a `g` prefix: `g_Glu` selects the gauge-corrected
+   Glu map, and `gGlu-gGABA` tests the difference between corrected Glu and GABA
+   maps. Include each component map too, as raw entries or `g` entries, for
+   example `g_Glu g_GABA gGlu-gGABA`. The prefix activates gauge correction
    automatically. Plain `Glu` and ratios use raw values. Gauge correction
-   requires at least two distinct maps, for example `z_Glu GABA`.
-   Within each subject, VLAD spatially z-scores each distinct selected input
-   over the intersection of the input population masks (population SD, `ddof=0`).
-   It averages all these z maps, including the target metabolite, into that
-   subject's common gauge, then subtracts that gauge from each z map. No log
-   transform or scaling back to signal units is applied. Raw and `z_` aliases
-   of the same input contribute only once to the gauge.
-   Gauge analyses use the common mask; raw analyses keep their original masks.
-   Raw stacks, 4D `gauge_term.nii.gz` (one volume per subject), per-map 4D
-   `gauge_z.nii.gz`, `gauge_common_mask.nii.gz`, subject-specific means/SDs in
+   requires at least two maps selected in the **Gauge inputs** popup beside
+   the metabolite field. It always lists the nine base metabolites NAA, NAAG,
+   Ins, GPCPCh, Glu, Gln, CrPCr, GABA and GSH, all selected by default. This
+   gauge contributor list is independent of the maps analyzed;
+   for example, NAAG can be analyzed while excluded from the gauge. Within each
+   subject, VLAD spatially z-scores each analyzed map on its own finite,
+   nonzero signal support and calculates the gauge from the popup's selected
+   maps. Quality and anatomical masks do not enter this calculation. At each
+   voxel it averages selected z maps with signal support there. Where only one map
+   contributes, the gauge is zero so that map's z score is retained. No log
+   transform or scaling back to signal units is applied. Quality and anatomical
+   masks are applied afterward, and each tested analyte keeps its own mask.
+   Existing `z_` inputs are accepted as aliases and reported with `g_` labels.
+   Raw stacks, 4D `gauge_term.nii.gz` (one volume per subject),
+   `gauge_contributor_count.nii.gz`, subject-specific means/SDs in
    `gauge_scaling.tsv`, and a JSON audit are retained alongside corrected inputs.
    For maps already gauge-corrected before harmonization, select unprefixed
    metabolite labels to analyze the supplied values directly.
@@ -122,7 +127,15 @@ When it changes, VLAD starts using the new folder and leaves the old one intact.
    same 0.5 cutoff. VLAD samples the WM mask onto each
    series grid with nearest-neighbour interpolation. Use **Precomputed mask per
    DWI series** when valid zero values should be included.
-   For MRSI, under **Tissue masks for report histograms**, download TemplateFlow's GM and
+   For MRSI, choose an **Anatomical restriction** in Population mask to leave all voxels
+   unrestricted, keep white matter, gray matter, cortical gray matter, subcortical
+   nuclei, or white and gray matter while excluding the cerebellum. The bundled
+   Harvard–Oxford masks use legacy MNI coordinates: confirm they are already registered
+   to the selected signal space. Nearest-neighbour resampling only matches voxel grids;
+   it does not register anatomy. A custom binary NIfTI can be used in the same way.
+   This restriction is intersected with each metabolite's own quality or precomputed
+   population mask.
+   Under **Tissue masks for report histograms**, download TemplateFlow's GM and
    WM probability maps for the exact analysis space. VLAD reuses them from its
    local `.cache/templateflow` directory or `TEMPLATEFLOW_HOME`. A voxel is
    assigned to the more probable of GM and WM when its probability is at least
@@ -346,8 +359,8 @@ Quality maps must match the signal map's space, resolution and grid. The
 alternative is a supplied binary population mask containing finite 0/1 values
 on that same grid. Preparation exports per-visit masks and per-metabolite
 population masks; the run's coverage percentage controls how many selected
-visits must pass at each voxel. **Quality population only** applies this mask
-without an additional tissue restriction.
+visits must pass at each voxel. In the guided GUI, **Anatomical restriction**
+can further limit each metabolite mask without combining masks across metabolites.
 
 Tissue masks must already be registered in the selected image space. The
 bundled HarvardOxford masks use legacy MNI coordinates; select them only when

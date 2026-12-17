@@ -19,6 +19,7 @@ from vlad.workflow.tissues import load_mask_image
 
 
 METABOLITE_LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9.+-]*')
+GAUGE_INPUT_METABOLITES = ('NAA', 'NAAG', 'Ins', 'GPCPCh', 'Glu', 'Gln', 'CrPCr', 'GABA', 'GSH')
 SUM_OF_METABOLITES = 'SUMOFMETABOLITES'
 NATIVE_SPACES = {'native', 't1w', 'dwi', 't2w', 'individual', 'orig', 'original'}
 DWI_NON_SCALAR_SUFFIXES = {'mask', 'probseg', 'dseg', 'dwiref', 'sbref', 't1w', 't2w', 'xfm', 'fieldmap'}
@@ -37,9 +38,10 @@ def validate_output_location(plan, output):
 def parse_analytes(values) -> dict:
     """Parse raw maps, voxelwise ratios, and gauge-corrected map contrasts."""
     tokens = [str(value).strip().removeprefix('met-') for value in values if str(value).strip()]
+    tokens = [re.sub(r'(^|[-+])z(?=_?[A-Z])', r'\1g', token) for token in tokens]
     if not tokens or len(tokens) != len(set(tokens)):
         raise ValueError('Specify distinct metabolite or ratio labels.')
-    gauge_token = re.compile(r'^z_?[A-Z].*(?:[+-]z?[A-Z].*)?$')
+    gauge_token = re.compile(r'^[gz]_?[A-Z].*(?:[+-][gz]?[A-Z].*)?$')
     explicit = [token for token in tokens if '/' not in token and not gauge_token.fullmatch(token)]
     if any(not METABOLITE_LABEL.fullmatch(token) for token in explicit):
         raise ValueError('Metabolite labels may contain letters, digits, dots, pluses and dashes.')
@@ -88,19 +90,19 @@ def parse_analytes(values) -> dict:
                 item['numerator_components'] = numerator_components
             analytes.append(item)
         elif gauge_token.fullmatch(token):
-            # A single z-prefixed term selects a gauge-corrected map; a signed
+            # A single g-prefixed term selects a gauge-corrected map; a signed
             # pair selects a contrast between gauge-corrected maps.
             expression = token[1:].removeprefix('_')
             terms = re.split(r'([+-])', expression)
-            names = [part.strip().removeprefix('z').removeprefix('_').removeprefix('met-')
+            names = [part.strip().removeprefix('g').removeprefix('z').removeprefix('_').removeprefix('met-')
                      for part in terms[::2]]
             signs = [1 if sign == '+' else -1 for sign in terms[1::2]]
             if not names or any(not METABOLITE_LABEL.fullmatch(name) for name in names):
-                raise ValueError(f'Invalid gauge-map expression {token!r}; use z_Glu or zGlu-zGABA.')
+                raise ValueError(f'Invalid gauge-map expression {token!r}; use g_Glu or gGlu-gGABA.')
             if len(names) == 1:
                 name = names[0]
-                identifier = f'z-{name}'
-                analytes.append({'id': identifier, 'label': f'z_{name}', 'operation': 'identity',
+                identifier = f'g-{name}'
+                analytes.append({'id': identifier, 'label': f'g_{name}', 'operation': 'identity',
                                  'numerator': name, 'denominator': [], 'components': [name],
                                  'view': 'gauge'})
             else:
@@ -290,7 +292,11 @@ def scan_signals(config: dict, visits: list[str]) -> dict:
     if not config.get('space'):
         raise ValueError('Specify the space- label.')
     parsed = parse_analytes(config.get('metabolites', []))
-    metabolites = parsed['source_metabolites']
+    gauge_metabolites = (list(dict.fromkeys(config.get('gauge_metabolites', [])))
+                         if any(item.get('view') == 'gauge' for item in parsed['analytes']) else [])
+    if not set(gauge_metabolites) <= set(GAUGE_INPUT_METABOLITES):
+        raise ValueError('Gauge inputs must be selected from the nine supported base metabolites.')
+    metabolites = list(dict.fromkeys([*parsed['source_metabolites'], *gauge_metabolites]))
     index = _by_visit(index_images(config['folder']))
     rows = []
     for visit in visits:
@@ -315,10 +321,14 @@ def scan_quality(config: dict, signals: dict) -> dict:
     if not metrics or len({item['name'] for item in metrics}) != len(metrics):
         raise ValueError('Choose distinct quality metrics.')
     index = _by_visit(index_images(config['folder']))
+    analyzed_sources = {component for item in signals.get('analytes', [])
+                        for component in item.get('components', [])}
     rows = []
     for row in signals['rows']:
         quality, issues, missing = {}, list(row['issues']), False
         for met, signal in row['images'].items():
+            if met not in analyzed_sources:
+                continue
             quality[met] = {}
             for metric in metrics:
                 if not metric['desc']:

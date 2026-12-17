@@ -256,56 +256,6 @@ def _tested_role(plan):
     return roles[0]
 
 
-def _report_tabs(panels):
-    """Offline accessible tabs, with readable no-script and print fallbacks."""
-    buttons, contents = [], []
-    for number, (label, content) in enumerate(panels):
-        tab_id, panel_id = f'report-tab-{number}', f'report-panel-{number}'
-        buttons.append(f'<button type="button" role="tab" id="{tab_id}" aria-controls="{panel_id}" '
-                       f'aria-selected="{"true" if number == 0 else "false"}" '
-                       f'tabindex="{0 if number == 0 else -1}">{_escape(label)}</button>')
-        contents.append(f'<div class="report-panel" role="tabpanel" id="{panel_id}" '
-                        f'aria-labelledby="{tab_id}" tabindex="0">{content}</div>')
-    navigation = ('<nav class="report-tabs" aria-label="Report navigation"><div role="tablist" '
-                  'aria-label="Report sections" aria-orientation="horizontal">' + ''.join(buttons) + '</div></nav>')
-    script = '''<script>
-(() => {
-  const navigation = document.querySelector('.report-tabs');
-  if (!navigation) return;
-  const tabs = Array.from(navigation.querySelectorAll('[role="tab"]'));
-  function activate(selected, focus) {
-    tabs.forEach(tab => {
-      const active = tab === selected;
-      tab.setAttribute('aria-selected', String(active));
-      tab.tabIndex = active ? 0 : -1;
-      document.getElementById(tab.getAttribute('aria-controls')).hidden = !active;
-    });
-    if (focus) {
-      selected.focus();
-      selected.scrollIntoView({block: 'nearest', inline: 'nearest'});
-    }
-  }
-  tabs.forEach((tab, index) => {
-    tab.addEventListener('click', () => activate(tab, false));
-    tab.addEventListener('keydown', event => {
-      let target;
-      if (event.key === 'ArrowRight') target = (index + 1) % tabs.length;
-      else if (event.key === 'ArrowLeft') target = (index - 1 + tabs.length) % tabs.length;
-      else if (event.key === 'Home') target = 0;
-      else if (event.key === 'End') target = tabs.length - 1;
-      else return;
-      event.preventDefault();
-      activate(tabs[target], true);
-    });
-  });
-  if (tabs.length) activate(tabs[0], false);
-  document.documentElement.classList.add('report-js');
-})();
-</script>'''
-    return (navigation + '<noscript><p class="meta">JavaScript is disabled; all report sections are shown below.</p></noscript>'
-            + ''.join(contents) + script)
-
-
 def _across_test_adjustments(summary, output, method):
     """One global-null p per map, adjusted within each inference family."""
     if method == 'none':
@@ -388,7 +338,7 @@ def generate_guided_report(plan, output, summary=None):
         if not stat_path.is_file():
             missing_row = {map_column: metabolite, 'Contrast': contrast, 'Corrected map': stat_path.name,
                            'Significant voxels': '—', 'Tested mask voxels': '—', 'Coverage (%)': '—',
-                           'Report status': 'corrected map missing'}
+                           'Status': 'Map unavailable'}
             adjustment = adjustments[row_number - 1]
             if adjustment:
                 missing_row.update({'Global test p': 1., 'Adjusted test p': adjustment['adjusted_p'],
@@ -413,18 +363,18 @@ def generate_guided_report(plan, output, summary=None):
         significant = np.isfinite(corrected_map) & population & (corrected_map > SIGNIFICANCE)
         within_map_count = int(significant.sum())
         adjustment = adjustments[row_number - 1]
-        if adjustment and not adjustment['rejected']:
-            significant[:] = False
         voxel_count = int(significant.sum())
+        correction_passed = not adjustment or adjustment['rejected']
         coverage = 100. * voxel_count / tested_voxels
         overview_row = {map_column: metabolite, 'Contrast': contrast, 'Corrected map': stat_path.name,
-                        'Significant voxels': voxel_count, 'Tested mask voxels': tested_voxels, 'Coverage (%)': coverage}
+                        'Significant voxels': voxel_count, 'Tested mask voxels': tested_voxels, 'Coverage (%)': coverage,
+                        'Status': 'Significant' if voxel_count else 'Not significant'}
         overview.append(overview_row)
         if adjustment:
             overview_row.update({'Within-map significant voxels': within_map_count,
                                  'Global test p': adjustment['global_p'], 'Adjusted test p': adjustment['adjusted_p'],
                                  'Across-test method': METHODS[method], 'Tests in family': adjustment['family_size'],
-                                 'Test survives correction': 'Yes' if adjustment['rejected'] else 'No'})
+                                 'Test survives correction': 'Yes' if correction_passed else 'No'})
         details = dict(analyte=analyte_id, metabolite=metabolite, contrast=contrast, map=str(stat_path),
                        tested_mask_voxels=tested_voxels, voxels_p_lt_0_05=voxel_count,
                        coverage_percent=coverage)
@@ -439,12 +389,11 @@ def generate_guided_report(plan, output, summary=None):
                             f'global p={adjustment["global_p"]:.5g}, adjusted p={adjustment["adjusted_p"]:.5g}; '
                             f'{adjustment["family_size"]} tests in the {_escape(adjustment["family"])} family. '
                             f'{within_map_count} voxels pass within-map correction before this test-level decision.</p>')
-        if not voxel_count:
-            result_panels.append((tab_label, '<section>' + heading + counts_note +
-                                  '<h3>No significant clusters</h3><p>No voxels are reported after the selected '
-                                  'within-map and across-test criteria.</p></section>'))
-            continue
-        significant_maps += 1
+            if not correction_passed:
+                counts_note += ('<p class="warning"><strong>Across-test correction not passed.</strong> '
+                                'The within-map corrected voxels and maps are still shown, as they would be without '
+                                'across-test correction.</p>')
+        significant_maps += bool(voxel_count)
         match = re.search(r'_corrp_([tf]stat\d+)\.nii', stat_path.name)
         statistic_id = match[1] if match else f'tstat{row_number}'
         statistic = 'F' if statistic_id.startswith('f') else 't'
@@ -454,6 +403,26 @@ def generate_guided_report(plan, output, summary=None):
             raw_statistics, statistic = _raw_statistic_map(stat_path, image)
         except (OSError, ValueError, nib.filebasedimages.ImageFileError) as exc:
             raw_error = str(exc)
+        if not raw_error:
+            whole_brain_path = assets / f'{prefix}_whole-brain-statistic.png'
+            _slice_figure(image, raw_statistics, population, tfce_template if kind == 'tfce' else reference,
+                          whole_brain_path,
+                          f'{metabolite} · {contrast} · unthresholded whole-brain {statistic}-statistic',
+                          'Reds' if statistic == 't' else 'viridis')
+            generated_files.extend([whole_brain_path.name, whole_brain_path.with_suffix('.svg').name])
+            whole_brain_panel = ('<figure class="plot"><h3>Whole-brain unthresholded statistic map</h3>'
+                                 f'{_embedded(whole_brain_path, "image/png")}<figcaption class="meta">'
+                                 f'Raw {statistic}-statistics are shown throughout this map’s tested population mask, '
+                                 'without a significance threshold.</figcaption></figure>')
+        else:
+            whole_brain_panel = f'<p class="warning">Whole-brain statistic map unavailable. {_escape(raw_error)}</p>'
+        if not voxel_count:
+            details['status'] = 'not significant'
+            result_panels.append((tab_label, '<section>' + heading + counts_note +
+                                  '<p class="result-status not-significant">No within-map significant voxels.</p>' +
+                                  whole_brain_panel + '</section>'))
+            continue
+        details['status'] = 'significant' if correction_passed else 'significant_within_map_correction_only'
         tissue_panel = '' if dwi else '<p class="meta">GM/WM tissue maps are unavailable for this space.</p>'
         if tissue_paths:
             if raw_error:
@@ -518,7 +487,11 @@ def generate_guided_report(plan, output, summary=None):
             generated_files.append(regression_path.name)
         generated_files.extend([mask_path.name, values_path.name, plot_path.name])
         result_panels.append((tab_label,
-            '<section>' + heading + counts_note + slice_panel + tissue_panel +
+            '<section>' + heading + counts_note +
+            '<p class="result-status significant">Within-map significant'
+            + (' · across-test correction passed' if correction_passed else ' · across-test correction not passed')
+            + '</p>' +
+            slice_panel + tissue_panel +
             f'<figure class="plot">{_embedded(plot_path, "image/svg+xml")}'
             '<figcaption class="meta">Each point is one included subject/session, averaged across the significant '
             'voxels for this result. Numeric plots show descriptive OLS R², a two-sided slope p-value, '
@@ -526,7 +499,7 @@ def generate_guided_report(plan, output, summary=None):
             '<p class="warning"><strong>Descriptive only:</strong> the regional values use voxels selected by this same '
             'Randomise result. The regression p-value is an unadjusted descriptive association, '
             'not an independent confirmatory test or the confound-adjusted Randomise p-value.</p>'
-            '<h3>Significant clusters</h3>' + _table(clusters) +
+            '<h3>Significant clusters</h3>' + _table(clusters) + whole_brain_panel +
             f'<p class="meta">Assets: {_escape(mask_path.name)}, {_escape(values_path.name)}</p></section>'))
     contrasts = [{'Contrast': label, **dict(zip(plan['model'].get('columns', []), weights))}
                  for label, weights in zip(plan['model'].get('contrast_labels', []), plan['model'].get('contrasts', []))]
@@ -546,7 +519,31 @@ def generate_guided_report(plan, output, summary=None):
         for field in ('Global test p', 'Adjusted test p'):
             if isinstance(row.get(field), (int, float)):
                 row[field] = f'{row[field]:.5g}'
-    overview_panel = ('<section><h2>Corrected-map overview</h2>'
+    guide_cards = []
+    side_links = []
+    for index, row in enumerate(overview, 1):
+        status = row.get('Status', 'Map unavailable')
+        css_status = {'Significant': 'significant', 'Not significant': 'not-significant'}.get(status, 'unavailable')
+        title = f'{_escape(row.get(map_column, "Result"))} · {_escape(row.get("Contrast", ""))}'
+        correction_badge = ''
+        if status == 'Significant' and method != 'none':
+            passed = row.get('Test survives correction') == 'Yes'
+            correction_badge = (f'<small class="correction-badge {"passed" if passed else "failed"}">'
+                                f'MC {"passed" if passed else "not passed"}</small>')
+        correction_class = ' has-correction' if correction_badge else ''
+        guide_cards.append(f'<a class="result-link {css_status}{correction_class}" href="#result-{index}">'
+                           f'<strong>{title}</strong><span>{_escape(status)} · '
+                           f'{_escape(row.get("Significant voxels", "—"))} significant voxels</span>'
+                           f'{correction_badge}</a>')
+        side_links.append(f'<a class="side-result-link {css_status}" href="#result-{index}">'
+                          f'<span>{title}</span>{correction_badge}</a>')
+    result_guide = '<nav class="result-guide" aria-label="Jump to a result">' + ''.join(guide_cards) + '</nav>'
+    side_navigation = ('<aside class="side-navigation" aria-label="Sticky result navigation">'
+                       '<a class="top-link" href="#report-top">↑ Back to top</a>'
+                       '<nav class="side-result-list" aria-label="Results">' + ''.join(side_links) + '</nav></aside>')
+    overview_panel = ('<section><h2>Results at a glance</h2>'
+                      '<p class="meta">Green marks results with within-map significant voxels. The badge shows whether across-test correction passed; gray marks results with no within-map significant clusters.</p>'
+                      + result_guide + '<h3>Corrected-map summary</h3>'
                       '<p class="meta">Coverage (%) = significant voxels / tested population-mask voxels × 100. '
                       'Counts use corrected p &lt; 0.05 within each tested mask.</p>' + _table(formatted_overview) + empty + '</section>')
     model_panel = (f'<section><h2>Model and contrasts</h2><p>{len(subjects)} observations · '
@@ -559,8 +556,9 @@ def generate_guided_report(plan, output, summary=None):
                             '<p>When selected, across-test adjustment uses one global test p-value per metabolite/contrast: '
                             'the minimum spatially FWE-corrected voxel p-value in its tested mask. '
                             'All saved tests, including missing maps assigned p=1, belong to the family; '
-                            'TFCE and voxelwise inference are separate families. Only tests with adjusted p &lt; 0.05 '
-                            'are displayed as significant. This controls test-level hypotheses, not joint voxelwise '
+                            'TFCE and voxelwise inference are separate families. A failed across-test correction is '
+                            'shown on the result and its map remains visible when within-map corrected voxels exist. '
+                            'This controls test-level hypotheses, not joint voxelwise '
                             'error across all maps. BH assumes independence or positive dependence; BY allows '
                             'arbitrary dependence. Raw regression p-values are not used for this correction.</p>'
                             '<p>Slice colors show raw t- or F-statistics within that significance mask, not p-values '
@@ -568,8 +566,11 @@ def generate_guided_report(plan, output, summary=None):
                             'Their shaded bands are 95% pointwise confidence intervals for the fitted mean, not prediction intervals.</p>'
                             '<p>The header describes the additional gauge step performed by this workflow; input maps may '
                             'already have been gauge-corrected during preprocessing.</p></section>')
-    panels = [('Overview', overview_panel), *result_panels,
-              ('Model and contrasts', model_panel), ('Interpretation', interpretation_panel)]
+    result_sections = ''.join(f'<div id="result-{index}" class="result-section">{content}</div>'
+                              for index, (_, content) in enumerate(result_panels, 1))
+    document_sections = (overview_panel + result_sections +
+                         '<div id="model-and-contrasts">' + model_panel + '</div>' +
+                         '<div id="interpretation">' + interpretation_panel + '</div>')
     document = f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>VLAD visual report</title>
 <style>
@@ -579,17 +580,28 @@ header p{{overflow-wrap:anywhere}}h1{{font-size:1.8rem}}h2{{color:#087f8c}}.meta
 .plot{{max-width:720px;margin:1rem auto}}img{{width:100%;height:auto}}.table-scroll{{overflow:auto}}
 table{{border-collapse:collapse;width:100%;font-size:.85rem}}th,td{{padding:.5rem;border-bottom:1px solid #d7e2e8;text-align:left}}
 th{{background:#eef5f7}}.warning{{background:#fff4d6;padding:.8rem;border-left:4px solid #d99b22}}
-.report-tabs{{display:none;position:sticky;top:0;z-index:10;background:#edf3f6;padding:.5rem 0}}
-.report-js .report-tabs{{display:block}}[role="tablist"]{{display:flex;gap:.4rem;overflow-x:auto;padding:.2rem}}
-[role="tab"]{{flex:0 0 auto;max-width:22rem;padding:.7rem .9rem;border:1px solid #b8ccd4;border-radius:6px;background:white;color:#183448;font:inherit;font-size:.85rem;cursor:pointer}}
-[role="tab"][aria-selected="true"]{{background:#087f8c;border-color:#087f8c;color:white}}
-[role="tab"]:focus-visible,.report-panel:focus-visible{{outline:3px solid #d99b22;outline-offset:3px}}
-.report-panel[hidden]{{display:none}}
-@media print{{body{{max-width:none;margin:0;background:white}}.report-tabs,noscript{{display:none!important}}
-.report-panel[hidden]{{display:block!important}}section{{padding:.6rem 0;border-radius:0}}figure,img{{break-inside:avoid}}}}
-</style></head><body><header><h1>VLAD Randomise visual report</h1><p>{_escape(output)}</p>
+.result-guide{{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:.65rem;margin:1rem 0}}
+.result-link{{display:flex;flex-direction:column;gap:.25rem;padding:.8rem 1rem;border-radius:7px;text-decoration:none;color:#183448;border:1px solid #cad7dd}}
+.result-link span{{font-size:.85rem;color:#405966}}.result-link.significant,.result-status.significant{{background:#e5f5ec;border-color:#27824b;color:#145b32}}
+.result-link.not-significant,.result-status.not-significant{{background:#f0f3f5;border-color:#aab8bf;color:#44555e}}
+.result-link.unavailable{{background:#fff4d6;border-color:#d99b22}}.result-status{{display:inline-block;padding:.35rem .7rem;border:1px solid;border-radius:5px;font-weight:650}}
+.result-link{{position:relative;padding-right:1rem}}.result-link.has-correction{{padding-bottom:2rem}}
+.result-link .correction-badge{{position:absolute;top:auto;right:.45rem;bottom:.4rem;max-width:none;text-align:center}}
+.correction-badge{{display:inline-block;padding:.12rem .35rem;border-radius:4px;font-size:.62rem;line-height:1.1;font-weight:700}}
+.correction-badge.passed{{background:#d2f0df;color:#145b32}}.correction-badge.failed{{background:#ffe3c2;color:#874400}}
+.report-layout{{display:grid;grid-template-columns:220px minmax(0,1fr);gap:1rem;align-items:start}}
+.report-layout main{{min-width:0}}.side-navigation{{position:sticky;top:1rem;max-height:calc(100vh - 2rem);overflow:auto;background:white;padding:.7rem;border-radius:9px}}
+.top-link{{display:block;padding:.65rem .7rem;margin-bottom:.5rem;border-radius:6px;background:#087f8c;color:white;text-decoration:none;font-weight:700}}
+.side-result-list{{display:grid;gap:.35rem}}.side-result-link{{position:relative;display:flex;flex-direction:column;gap:.25rem;padding:.55rem .65rem;border:1px solid #cad7dd;border-radius:6px;color:#183448;text-decoration:none;font-size:.84rem}}
+.side-result-link.significant{{background:#e5f5ec;border-color:#27824b;color:#145b32}}.side-result-link.not-significant{{background:#f0f3f5;color:#44555e}}
+.side-result-link.unavailable{{background:#fff4d6;border-color:#d99b22}}.side-result-link .correction-badge{{position:static;align-self:flex-start}}
+.result-section,#model-and-contrasts,#interpretation,#report-top{{scroll-margin-top:1rem}}a:focus-visible{{outline:3px solid #d99b22;outline-offset:3px}}
+@media(max-width:900px){{.report-layout{{grid-template-columns:1fr}}.side-navigation{{top:0;max-height:12rem;z-index:5}}.side-result-list{{display:flex;overflow-x:auto}}.side-result-link{{flex:0 0 170px}}}}
+@media print{{body{{max-width:none;margin:0;background:white}}section{{padding:.6rem 0;border-radius:0}}figure,img{{break-inside:avoid}}}}
+</style></head><body><header id="report-top"><h1>VLAD Randomise visual report</h1><p>{_escape(output)}</p>
 <p>{len(subjects)} observations · {len(plan['data']['metabolites'])} {map_kind} · {len(plan['model']['contrasts'])} contrasts{gauge_note}.</p>
-<p class="meta">{template_heading}: {_escape(template_note)}</p></header>{_report_tabs(panels)}</body></html>'''
+<p class="meta">{template_heading}: {_escape(template_note)}</p></header>
+<div class="report-layout">{side_navigation}<main>{document_sections}</main></div></body></html>'''
     (output / 'report.html').write_text(document, encoding='utf-8')
     pd.DataFrame(overview).to_csv(assets / 'overview.tsv', sep='\t', index=False)
     generated_files.append('overview.tsv')
@@ -600,6 +612,6 @@ th{{background:#eef5f7}}.warning{{background:#fff4d6;padding:.8rem;border-left:4
                 'significance': {'corrected_p_operator': '<', 'corrected_p': .05, 'fsl_one_minus_p_operator': '>', 'fsl_one_minus_p': SIGNIFICANCE},
                 'slice_colors': 'raw t/F statistics inside the corrected significance mask',
                 'multiple_comparisons': {'method': method, 'scope': 'global metabolite/contrast tests within inference family'},
-                'tabs': [label for label, _ in panels], 'results': result_details}
+                'navigation': 'color-coded overview cards and sticky side result links', 'results': result_details}
     (assets / 'manifest.json').write_text(json.dumps(manifest, indent=2, allow_nan=False) + '\n')
     return manifest

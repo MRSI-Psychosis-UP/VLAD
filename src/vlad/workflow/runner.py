@@ -24,11 +24,12 @@ from vlad.gui.cohorts import atomic_text
 from vlad.gui.design import _vest, validate_contrasts
 from vlad.gui.templates import validate_reference_anatomy
 from vlad.native_randomise.build import ensure_threaded_randomise
-from vlad.workflow.core import (NATIVE_SPACES, local_nifti_path, validate_mask_path, validate_output_location,
+from vlad.workflow.core import (GAUGE_INPUT_METABOLITES, NATIVE_SPACES, local_nifti_path, validate_mask_path, validate_output_location,
                                 validate_population_paths)
-from vlad.workflow.gauge import subject_gauge
+from vlad.workflow.gauge import standardize_subject_map, subject_gauge
 from vlad.workflow.parallel import available_cpu_threads, parallel_settings
-from vlad.workflow.tissues import align_tissue_masks, align_white_matter, load_white_matter_image, report_tissue_inputs
+from vlad.workflow.tissues import (align_anatomical_mask, align_tissue_masks, align_white_matter,
+                                   load_white_matter_image, report_tissue_inputs)
 
 
 PROGRESS_PREFIX = 'VLAD_PROGRESS '
@@ -391,15 +392,17 @@ def validate_plan(plan):
         raise ValueError('Gauge correction must be enabled or disabled.')
     if modality == 'DWI' and _gauge_enabled(plan):
         raise ValueError('Gauge correction is available for MRSI only.')
-    gauge_inputs = {_gauge_key(item) for item in analytes if item['operation'] != 'contrast'}
-    if _gauge_enabled(plan) and len(gauge_inputs) < 2:
-        raise ValueError('Gauge correction requires at least two distinct metabolite or ratio maps. For example, enter z_Glu GABA.')
+    gauge_inputs = plan['data'].get('gauge_metabolites', [])
+    if _gauge_enabled(plan) and (len(set(gauge_inputs)) < 2 or
+                                 not set(gauge_inputs) <= set(GAUGE_INPUT_METABOLITES) or
+                                 not set(gauge_inputs) <= source_metabolites):
+        raise ValueError('Choose at least two of the nine base metabolites in the Gauge inputs popup.')
     selected_ids = {item['id'] for item in analytes}
     for item in analytes:
         if item['operation'] == 'contrast' and any(
-                component not in selected_ids and f'z-{component}' not in selected_ids
+                component not in selected_ids and f'g-{component}' not in selected_ids
                 for component in item['components']):
-            raise ValueError(f'{item["label"]}: include each component map (for example z_{item["components"][0]}) so VLAD can contrast their gauge-corrected values.')
+            raise ValueError(f'{item["label"]}: include each component map (for example g_{item["components"][0]}) so VLAD can contrast their gauge-corrected values.')
     if not options.get('tfce') and not options.get('voxelwise'):
         raise ValueError('Enable TFCE or voxelwise corrected inference.')
     for field in ('tfce_h', 'tfce_e', 'variance_smoothing'):
@@ -444,7 +447,22 @@ def validate_plan(plan):
         wm_path = validate_mask_path(wm['path'], 'White-matter mask', plan['data']['space'])
         load_white_matter_image(wm_path)
         source_paths.add(wm_path)
+    anatomical = mask.get('anatomical', {}) if modality == 'MRSI' else {}
+    if anatomical.get('kind', 'none') != 'none':
+        if not anatomical.get('path'):
+            raise ValueError('Anatomical mask: choose a mask for the selected anatomical restriction.')
+        if not anatomical.get('registered'):
+            raise ValueError('Anatomical mask: confirm it is already registered to the selected MRSI space.')
+        anatomy_path = validate_mask_path(anatomical['path'], 'Anatomical mask', plan['data']['space'])
+        anatomy_image = nib.load(anatomy_path)
+        anatomy_values = anatomy_image.get_fdata(dtype=np.float32)
+        if (len(anatomy_image.shape) != 3 or not np.isfinite(anatomy_values).all()
+                or not np.isin(anatomy_values, (0, 1)).all() or not anatomy_values.any()):
+            raise ValueError('Anatomical mask must be a nonempty 3D binary NIfTI.')
+        source_paths.add(anatomy_path)
     for row in rows:
+        for met in gauge_inputs:
+            source_paths.add(row['images'][met])
         for analyte in analytes:
             for met in analyte['components']:
                 source_paths.add(row['images'][met])
@@ -508,95 +526,118 @@ def _save(data, reference, path):
     nib.save(nib.Nifti1Image(data, reference.affine, header), path)
 
 
+def _prepare_gauge_inputs(plan, reference):
+    """Save selected base-map signal supports independently of QC masks."""
+    output = Path(plan['output_dir'])
+    root = output / '.gauge_inputs'
+    root.mkdir()
+    for metabolite in plan['data'].get('gauge_metabolites', []):
+        stack = np.lib.format.open_memmap(root / f'{metabolite}.npy', mode='w+', dtype='float32',
+                                          shape=(*reference.shape, len(plan['rows'])))
+        support_dir = root / metabolite
+        support_dir.mkdir()
+        for index, row in enumerate(plan['rows']):
+            image = _load(row['images'][metabolite], reference)
+            signal = image.get_fdata(dtype=np.float32)
+            stack[..., index] = np.nan_to_num(signal, nan=0., posinf=0., neginf=0.)
+            support = np.isfinite(signal) & (signal != 0)
+            _save(support.astype(np.uint8), reference, support_dir / f'{row["visit"]}.nii.gz')
+        del stack
+
+
 def _apply_gauge_correction(plan, reference):
-    """Spatially standardize and remove the common gauge within each subject."""
+    """Use the popup-selected maps to compute a gauge for each analyzed signal."""
     output = Path(plan['output_dir'])
     analytes = [item for item in _analytes(plan) if item['operation'] != 'contrast']
-    gauge_inputs = {_gauge_key(item): item for item in analytes}
-    positions = {key: index for index, key in enumerate(gauge_inputs)}
-    populations = {item['id']: nib.load(output / item['id'] / 'population_mask.nii.gz').get_fdata().astype(bool)
-                   for item in _analytes(plan)}
-    common = np.logical_and.reduce([populations[item['id']] for item in analytes])
-    if np.count_nonzero(common) < 2:
-        raise ValueError('Gauge correction needs at least two voxels in the common region of the selected map masks.')
-    _save(common.astype(np.uint8), reference, output / 'gauge_common_mask.nii.gz')
+    gauge_names = list(plan['data'].get('gauge_metabolites', []))
     subjects = plan['model']['subjects']
     shape = (*reference.shape, len(subjects))
-    temporary_paths = []
-    raw, z_maps, corrected = {}, {}, {}
+    gauge_root = output / '.gauge_inputs'
+    gauge_path = output / 'gauge_term.npy'
+    gauge = np.lib.format.open_memmap(gauge_path, mode='w+', dtype='float32', shape=shape)
+    gauge_arrays = {name: np.load(gauge_root / f'{name}.npy', mmap_mode='r') for name in gauge_names}
+    target_arrays = {item['id']: np.load(output / item['id'] / 'stack.npy', mmap_mode='r')
+                     for item in analytes}
+    corrected = {item['id']: np.lib.format.open_memmap(output / item['id'] / 'corrected.npy',
+                                                        mode='w+', dtype='float32', shape=shape)
+                 for item in analytes}
+    contributor_count = np.zeros(shape, dtype=np.uint16)
     scaling = []
-    gauge = None
     try:
-        gauge_path = output / 'gauge_term.npy'
-        temporary_paths.append(gauge_path)
-        gauge = np.lib.format.open_memmap(gauge_path, mode='w+', dtype='float32', shape=shape)
-        for key, item in gauge_inputs.items():
-            directory = output / item['id']
-            raw[key] = np.load(directory / 'stack.npy', mmap_mode='r')
-            for name, arrays in [('gauge_z', z_maps), ('corrected', corrected)]:
-                path = directory / f'{name}.npy'
-                temporary_paths.append(path)
-                arrays[key] = np.lib.format.open_memmap(path, mode='w+', dtype='float32', shape=shape)
         for index, subject in enumerate(subjects):
-            maps = np.stack([raw[key][..., index] for key in gauge_inputs])
+            maps = np.stack([gauge_arrays[name][..., index] for name in gauge_names])
+            masks = np.stack([nib.load(gauge_root / name / f'{subject}.nii.gz')
+                              .get_fdata().astype(bool) for name in gauge_names])
             try:
-                result = subject_gauge(maps, common)
+                result = subject_gauge(maps, masks)
             except ValueError as exc:
                 raise ValueError(f'{subject}: {exc}') from exc
             gauge[..., index] = result['gauge']
-            for key, item in gauge_inputs.items():
-                position = positions[key]
-                z_maps[key][..., index] = result['z'][position]
-                corrected[key][..., index] = result['corrected'][position]
-                scaling.append({'subject_visit': subject, 'map': item['id'],
-                                'spatial_mean': float(result['mean'][position]),
-                                'spatial_std': float(result['std'][position])})
+            contributor_count[..., index] = result['contributors']
+            for analyte in analytes:
+                support = nib.load(output / analyte['id'] / 'individual_signal_support' /
+                                   f'{subject}.nii.gz').get_fdata().astype(bool)
+                try:
+                    z_map, mean, std = standardize_subject_map(target_arrays[analyte['id']][..., index], support)
+                except ValueError as exc:
+                    raise ValueError(f'{subject} · {analyte["label"]}: {exc}') from exc
+                corrected[analyte['id']][..., index] = np.where(support, z_map - result['gauge'], 0.)
+                scaling.append({'subject_visit': subject, 'map': analyte['id'],
+                                'spatial_mean': mean, 'spatial_std': std})
         _save(gauge, reference, output / 'gauge_term.nii.gz')
-        for item in analytes:
-            key = _gauge_key(item)
-            directory = output / item['id']
-            _save(z_maps[key], reference, directory / 'gauge_z.nii.gz')
-            _save(corrected[key], reference, directory / 'signals.nii.gz')
-            if item.get('view', 'raw') == 'gauge':
-                _save(common.astype(np.uint8), reference, directory / 'population_mask.nii.gz')
-            _emit(f'[{item["label"]}] Per-subject gauge-corrected 4D signal image saved.')
+        _save(contributor_count, reference, output / 'gauge_contributor_count.nii.gz')
+        for analyte in analytes:
+            _save(corrected[analyte['id']], reference, output / analyte['id'] / 'signals.nii.gz')
     finally:
-        raw.clear()
-        z_maps.clear()
         corrected.clear()
+        gauge_arrays.clear()
+        target_arrays.clear()
         del gauge
-        for path in temporary_paths:
-            path.unlink(missing_ok=True)
-        for item in _analytes(plan):
-            (output / item['id'] / 'stack.npy').unlink(missing_ok=True)
+        gauge_path.unlink(missing_ok=True)
+        for analyte in analytes:
+            (output / analyte['id'] / 'corrected.npy').unlink(missing_ok=True)
+        for analyte in _analytes(plan):
+            (output / analyte['id'] / 'stack.npy').unlink(missing_ok=True)
+        shutil.rmtree(gauge_root, ignore_errors=True)
     pd.DataFrame(scaling).to_csv(output / 'gauge_scaling.tsv', sep='\t', index=False)
-    metadata = {'enabled': True, 'algorithm': 'within_subject_spatial_zscore_minus_common_mean',
-                'metabolites': [item['id'] for item in analytes],
-                'unique_gauge_inputs': [item['id'] for item in gauge_inputs.values()],
-                'subjects': subjects, 'ddof': 0, 'includes_target': True,
-                'common_mask': str(output / 'gauge_common_mask.nii.gz'),
-                'mask_voxels': int(common.sum()), 'outside_common_mask': 'zero; excluded from gauge analyses',
+    metadata = {'enabled': True, 'method': 'subject_signal',
+                'algorithm': 'within_subject_spatial_zscore_minus_selected_map_mean',
+                'metabolites': [item['id'] for item in analytes], 'unique_gauge_inputs': gauge_names,
+                'subjects': subjects, 'ddof': 0,
+                'gauge_support': 'Finite, nonzero signal support per selected base map; QC and anatomical masks are not used.',
+                'gauge_contributor_count': str(output / 'gauge_contributor_count.nii.gz'),
+                'single_map_voxel_rule': 'Gauge is zero when only one selected map contributes.',
                 'analytes': [{'id': item['id'], 'label': item['label']} for item in analytes],
-                'formula': 'z_m,s(v) = (x_m,s(v) - spatial_mean_m,s) / spatial_std_m,s; '
-                           'g_s(v) = mean_m(z_m,s(v)); corrected_m,s(v) = z_m,s(v) - g_s(v)',
-                'log_transform': False, 'units': 'spatial z-score minus subject common gauge',
+                'formula': 'Each analyzed map is spatially z-scored on its own finite, nonzero signal support; '
+                           'the gauge is the mean of available z maps from selected gauge inputs; '
+                           'corrected map = analyzed-map z score minus selected-map gauge.',
                 'scaling': str(output / 'gauge_scaling.tsv')}
     atomic_text(output / 'gauge_metadata.json', json.dumps(metadata, indent=2) + '\n')
+    _apply_gauge_contrasts(plan, reference)
+
+
+def _apply_gauge_contrasts(plan, reference):
+    output = Path(plan['output_dir'])
+    populations = {item['id']: nib.load(output / item['id'] / 'population_mask.nii.gz').get_fdata().astype(bool)
+                   for item in _analytes(plan)}
     for analyte in _analytes(plan):
         if analyte['operation'] != 'contrast':
             continue
         directory = output / analyte['id']
         selected_ids = {item['id'] for item in _analytes(plan)}
-        component_ids = [f'z-{name}' if f'z-{name}' in selected_ids else name
+        component_ids = [f'g-{name}' if f'g-{name}' in selected_ids else name
                          for name in analyte['components']]
         component_images = [nib.load(output / name / 'signals.nii.gz')
                             for name in component_ids]
         result = np.zeros(component_images[0].shape, dtype=np.float32)
         for component, coefficient in zip(component_images, analyte['coefficients']):
             result += np.asanyarray(component.dataobj, dtype=np.float32) * float(coefficient)
-        population = populations[analyte['id']] & common
+        component_masks = [populations[name] for name in component_ids if name in populations]
+        if len(component_masks) != len(component_ids):
+            raise ValueError(f'{analyte["label"]}: a component population mask is missing for the gauge contrast.')
+        population = populations[analyte['id']] & np.logical_and.reduce(component_masks)
         if not population.any():
-            raise ValueError(f'{analyte["label"]}: no voxels remain in the common gauge region.')
+            raise ValueError(f'{analyte["label"]}: no voxels remain in the component population masks.')
         _save(population.astype(np.uint8), reference, directory / 'population_mask.nii.gz')
         _save(result, reference, directory / 'signals.nii.gz')
 
@@ -652,8 +693,11 @@ def execute(plan, *, prepare_only=False):
         print(f'[{label}] Checking 3D images and constructing masks for {len(plan["rows"])} observations', flush=True)
         directory = output / met; directory.mkdir()
         (directory / 'individual_masks').mkdir()
+        if gauge_enabled:
+            (directory / 'individual_signal_support').mkdir()
         supplied = None
         white_matter = None
+        anatomical_mask = None
         counts = None
         stack = None
         finite_all = None
@@ -670,9 +714,16 @@ def execute(plan, *, prepare_only=False):
                     supplied = _load(local_nifti_path(mask['precomputed'][met]), image).get_fdata(dtype=np.float32)
                     if not np.isfinite(supplied).all() or not np.isin(supplied, [0, 1]).all() or not supplied.any():
                         raise ValueError(f'{label}: supplied population mask must be nonempty, finite and binary.')
+                    supplied = supplied.astype(bool)
                 elif mask['mode'] == 'white_matter':
                     wm = mask['white_matter']
                     white_matter = align_white_matter(local_nifti_path(wm['path']), image, probability=wm['probability'])
+                if mask.get('anatomical', {}).get('path'):
+                    anatomical_mask = align_anatomical_mask(mask['anatomical']['path'], image)
+                if supplied is not None and anatomical_mask is not None:
+                    supplied &= anatomical_mask
+                    if not supplied.any():
+                        raise ValueError(f'{label}: no voxels remain after applying the anatomical mask.')
             finite_all &= valid_signal
             if mask['mode'] in ('coverage', 'white_matter'):
                 good = valid_signal & (signal != 0)
@@ -692,8 +743,14 @@ def execute(plan, *, prepare_only=False):
                         good &= np.isfinite(values) & compare(values, threshold)
             else:
                 good = supplied.astype(bool) & valid_signal
+            if anatomical_mask is not None:
+                good &= anatomical_mask
             counts += good
             _save(good.astype(np.uint8), image, directory / 'individual_masks' / f'{row["visit"]}.nii.gz')
+            if gauge_enabled:
+                signal_support = valid_signal & np.isfinite(signal) & (signal != 0)
+                _save(signal_support.astype(np.uint8), image,
+                      directory / 'individual_signal_support' / f'{row["visit"]}.nii.gz')
             stack[..., index] = np.nan_to_num(signal, nan=0., posinf=0., neginf=0.)
             current = index + 1
             total_rows = len(plan['rows'])
@@ -717,7 +774,8 @@ def execute(plan, *, prepare_only=False):
             _emit(f'[{label}] Preparation complete (analysis not requested).')
             continue
     if gauge_enabled:
-        _emit('Computing spatial z-scores and the common gauge separately for each subject.')
+        _prepare_gauge_inputs(plan, reference)
+        _emit('Computing spatial z-scores and the selected-map gauge separately for each subject.')
         _apply_gauge_correction(plan, reference)
     summary = []
     _, result_labels = _statistic_outputs(model)
@@ -746,11 +804,12 @@ def execute(plan, *, prepare_only=False):
         summary.sort(key=lambda row: (metabolite_order[row.get('analyte', row['metabolite'])],
                                       contrast_order[row['contrast']], row['map']))
     pd.DataFrame(summary).to_csv(output / 'results.tsv', sep='\t', index=False)
-    gauge_note = ('Gauge-corrected stacks were generated for z-prefixed outputs; unprefixed metabolite and ratio analyses use raw stacks.'
+    gauge_note = ('Gauge-corrected stacks were generated using the subject-specific, QC-independent method; unprefixed metabolite and ratio analyses use raw stacks.'
                   if gauge_enabled else 'Gauge correction was not applied.')
     atomic_text(output / 'results.json', json.dumps({'status': 'prepared' if prepare_only else 'succeeded', 'results': summary, 'modality': modality,
                 'output_dir': str(output), 'model_columns': model['columns'], 'contrast_labels': result_labels,
                 'gauge_correction': {'enabled': gauge_enabled,
+                                     'method': 'subject_signal' if gauge_enabled else None,
                                      'term': str(output / 'gauge_term.nii.gz') if gauge_enabled else None},
                 'note': gauge_note + ' FSL corrected maps contain 1-p; report coverage uses values > 0.95 for strict corrected p < 0.05 within each tested population mask. Correction across metabolites or contrasts is not applied.'}, indent=2))
     from vlad.workflow.report import generate_guided_report

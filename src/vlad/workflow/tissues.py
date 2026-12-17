@@ -76,6 +76,18 @@ def align_white_matter(path, reference, *, probability=False):
     return aligned
 
 
+def align_anatomical_mask(path, reference):
+    """Resample a confirmed, registered binary anatomical mask to a signal grid."""
+    image = load_mask_image(Path(path).expanduser(), 'Anatomical mask')
+    values = image.get_fdata(dtype=np.float32)
+    if not np.isfinite(values).all() or not np.isin(values, (0, 1)).all():
+        raise ValueError('The anatomical mask must contain only finite binary 0/1 values.')
+    aligned = _align_binary(values, image, reference)
+    if not aligned.any():
+        raise ValueError('The anatomical mask is empty on the signal grid. Check that it is registered to the selected space.')
+    return aligned
+
+
 def align_tissue_masks(paths, reference, *, probabilities=False):
     """Sample binary masks on the reference grid using their existing affines."""
     images = {key: load_mask_image(path, TISSUES[key]) for key, path in paths.items()}
